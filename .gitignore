@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Логи и временные файлы
+*.log
+*.tmp
+*.bak
+*.bak_*
+spy_log.jsonl
+server/*.jsonl
+
+# Локальные настройки
+tools/deploy_target.txt
+/offhangar_user/
+
+# Файлы клиента игры в репозиторий не кладём (это собственность Wargaming)
+res/
+res_mods/
+*.pkg
+*.7z
+WorldOfTanks.exe
