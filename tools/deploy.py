@@ -8,7 +8,8 @@
     gui/...                   ->  gui/...
 
 Что скрипт НЕ трогает:
-- config.json в папке игры (там ваши настройки, например network_mode);
+- config_defaults.json и config.json в папке игры (там ваши настройки,
+  например network_mode; мод читает config_defaults.json);
   чтобы заменить его версией из репозитория, есть ключ --overwrite-config;
 - CameraNode.pyc и OfflineEntity.pyc: это загрузчик мода, без них мод не стартует;
 - файлы, которых нет в репозитории (navmesh, tools и т. п. из релиза).
@@ -41,6 +42,8 @@ SKIP_SUFFIXES = ('.md', '.bak', '.pyc', '.pyo', '.orig', '.tmp')
 SKIP_NAME_PARTS = ('.bak_',)
 PROTECTED = {'CameraNode.pyc', 'OfflineEntity.pyc'}
 CONFIG_NAME = 'config.json'
+# Мод читает настройки из config_defaults.json; config.json нужен, только если его нет.
+CONFIG_NAMES = ('config_defaults.json', 'config.json')
 
 
 def read_target(arg):
@@ -105,7 +108,7 @@ def deploy(client, dry_run, overwrite_config):
     copied = skipped_same = kept_config = removed_pyc = 0
     for src, dst in plan(client):
         name = os.path.basename(dst)
-        if name == CONFIG_NAME and os.path.isfile(dst) and not overwrite_config:
+        if name in CONFIG_NAMES and os.path.isfile(dst) and not overwrite_config:
             kept_config += 1
             continue
         if same_content(src, dst):
@@ -134,11 +137,14 @@ def set_network(client, enabled, host_port, dry_run):
     if host_port:
         host, _, port_text = host_port.partition(':')
         port = int(port_text) if port_text else 28782
+    paths = []
     for base in (os.path.join(client, 'gui', 'mods', 'offhangar'),
                  os.path.join(client, 'offhangar')):
-        path = os.path.join(base, CONFIG_NAME)
-        if not os.path.isfile(path):
-            continue
+        for config_name in CONFIG_NAMES:
+            path = os.path.join(base, config_name)
+            if os.path.isfile(path):
+                paths.append(path)
+    for path in paths:
         with open(path, encoding='utf-8') as f:
             data = json.load(f)
         data['network_mode'] = bool(enabled)

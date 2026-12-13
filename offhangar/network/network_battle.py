@@ -26,7 +26,7 @@ POLL_INTERVAL = 1.0 / 60.0
 INPUT_INTERVAL = 1.0 / 30.0
 BOT_STATE_INTERVAL = 1.0 / 30.0
 PING_INTERVAL = 1.0
-MAX_MESSAGE_BYTES = 256 * 1024
+MAX_MESSAGE_BYTES = 1024 * 1024  # fork: bot_manifest of fr3asikx build exceeds 256 KiB
 
 try:
 	_TEXT_TYPES = (basestring,)
