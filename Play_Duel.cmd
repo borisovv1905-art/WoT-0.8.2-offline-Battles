@@ -1,0 +1,14 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+set "WOT_RL_ARMOR=duel"
+set "PY=%CD%\.venv\Scripts\python.exe"
+"%PY%" -B -c "import sys; sys.path.insert(0,'server'); from server_bot_ai import BotPlanner; sys.exit(0 if BotPlanner().duelist else 1)"
+if errorlevel 1 (
+  echo Duel model or Python environment unavailable.
+  pause
+  exit /b 1
+)
+start "WoT Duel - local server" /D "%CD%\server" "%PY%" -B lan_battle_server.py --host 127.0.0.1
+"%PY%" -B tools\launcher.py
+if errorlevel 1 pause
