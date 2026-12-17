@@ -1,28 +1,152 @@
 # -*- coding: utf-8 -*-
-"""Stub for lan_waiting_room to eliminate legacy BigWorld GUI overlay that broke fullscreen cursor."""
+"""Python 2 game thread <-> local Python 3 launcher. No extra network port."""
+import io
+import json
+import os
+import time
 
-_active = False
-_player = None
-_selected_map = None
+_active = None
+_root = 'offhangar_user'
+_request = os.path.join(_root, 'lan-command.json')
+_state = os.path.join(_root, 'lan-state.json')
+_session = None
 _status = ''
+_last = 0.0
+_hud = []
+_hud_failed = False
+
+
+def _hide_hud():
+	while _hud:
+		item = _hud.pop()
+		try:
+			import GUI
+			GUI.delRoot(item)
+		except Exception:
+			pass
+
+
+def _show_hud(hp, damage, alive):
+	global _hud_failed
+	if _hud_failed:
+		return
+	try:
+		import GUI
+		if not _hud:
+			for index in range(3):
+				if index < 2:
+					item = GUI.Simple('gui/maps/icons/offhangar/internal_debug_pixel.dds')
+					item.widthMode = item.heightMode = 'CLIP'
+					item.width, item.height = 0.52, 0.012
+					item.position = (-0.26, 0.822, 0.08 - index * 0.01)
+					item.horizontalAnchor = 'LEFT'
+					item.materialFX = 'BLEND'
+					item.colour = (25, 26, 29, 220) if not index else (239, 178, 82, 255)
+				else:
+					item = GUI.Text()
+					item.font = 'default_medium.font'
+					item.position = (0.0, 0.866, 0.05)
+					item.horizontalAnchor = 'CENTER'
+					item.colour = (255, 245, 220, 255)
+				item.horizontalPositionMode = item.verticalPositionMode = 'CLIP'
+				item.verticalAnchor = 'CENTER'
+				item.visible = True
+				GUI.addRoot(item)
+				_hud.append(item)
+		_hud[1].width = 0.52 * hp / 15000.0
+		_hud[2].text = (u'Белый тигр   %d / 15000 HP     В строю %d     Ваш урон %d' %
+			(hp, alive, damage)).encode('utf-8')
+	except Exception as error:
+		_hide_hud()
+		_hud_failed = True
+		from gui.mods.offhangar.logging import LOG_ERROR
+		LOG_ERROR('White Tiger HUD unavailable: %s' % error)
+
 
 def is_active():
-	return False
+	return _active is not None
+
 
 def selected_map():
-	return _selected_map
+	return getattr(_active, 'map_name', None)
+
+
+def _write(data):
+	data.update(session=_session, timestamp=time.time())
+	try:
+		if not os.path.isdir(_root):
+			os.makedirs(_root)
+		with io.open(_state, 'wb') as stream:
+			stream.write(json.dumps(data, ensure_ascii=True).encode('ascii'))
+	except IOError:
+		pass
+
 
 def set_status(message):
 	global _status
 	_status = str(message or '')
+	update()
+
 
 def open(player):
-	return False
+	global _active, _session, _status
+	import BigWorld
+	_active = player._offhangar_network_client
+	_session = str(time.time())
+	_status = ''
+	client = _active
+
+	def poll():
+		global _status
+		if _active is not client:
+			return
+		if not client.running or client.phase != 'waiting':
+			close()
+			return
+		if os.path.isfile(_request):
+			try:
+				with io.open(_request, 'rb') as stream:
+					cmd = json.loads(stream.read())
+				os.remove(_request)
+				if cmd.pop('session', None) == _session:
+					_status = ''
+					if cmd.get('action') == 'start':
+						client.request_start()
+					elif cmd.get('action') in ('settings', 'ready', 'team'):
+						cmd['type'] = 'room'
+						client._send(cmd)
+			except (IOError, OSError, ValueError, AttributeError, TypeError):
+				_status = 'command_error'
+		BigWorld.callback(0.2, poll)
+	poll()
+	return True
+
 
 def update(player=None):
-	return False
+	if _active is not None:
+		data = dict(getattr(_active, 'room', {}))
+		data.update(me=_active.player_id, status=_status)
+		_write(data)
+
 
 def close():
-	global _active, _player
-	_active = False
-	_player = None
+	global _active
+	_hide_hud()
+	if _active is not None:
+		_write(dict(phase='closed'))
+	_active = None
+
+
+def battle(client, message):
+	global _last
+	now = time.time()
+	if now - _last < 0.5:
+		return
+	_last = now
+	tiger = message.get('tiger')
+	if tiger and getattr(getattr(client.player, 'arena', None), 'period', 0) in (2, 3):
+		_show_hud(tiger['hp'], tiger['damage'].get(str(client.player_id), 0),
+			sum(1 for p in message['players'] if p['alive']))
+	_write(dict(phase='battle', mode=client.mode, me=client.player_id,
+		players=message.get('players', []), tiger=message.get('tiger'),
+		result=message.get('battle_result')))

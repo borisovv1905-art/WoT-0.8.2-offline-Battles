@@ -35,7 +35,7 @@ from server_bot_ai import BotPlanner
 from server_bot_navigation import BotPathResolver
 
 
-PROTOCOL_VERSION = 8
+PROTOCOL_VERSION = 9
 CLIENT_BUILD = "1.8.60-native-experimental-20260815"
 TICK_HZ = 30.0
 SERVER_PERF_LOG_SECONDS = 5.0
@@ -559,7 +559,9 @@ class BattleState:
     def __init__(self, map_name=DEFAULT_MAP, max_players=30):
         self.map_option = map_name
         self.map_name = self._choose_map()
-        self.max_players = max(1, min(int(max_players), 64))
+        self.max_players = max(1, min(int(max_players), 30))
+        self.mode = "random"
+        self.bot_counts = [15, 15]
         self.players: Dict[int, Player] = {}
         self.next_id = 1
         # Keep teams balanced, but do not permanently pin the room creator to
@@ -734,7 +736,8 @@ class BattleState:
 
     def add_player(self, conn, address, hello):
         with self.lock:
-            if len(self.players) >= self.max_players:
+            limit = {"coop": 15, "white_tiger": 10}.get(self.mode, 30)
+            if len(self.players) >= min(limit, self.max_players):
                 return None, "full", None
             if self.phase == "battle":
                 # A frozen manifest occupies every non-human slot selected at
@@ -760,7 +763,10 @@ class BattleState:
                 health=max(1, min(int(_finite_float(hello.get("max_health"), 1000)), 100000)),
                 max_health=max(1, min(int(_finite_float(hello.get("max_health"), 1000)), 100000)),
             )
+            player.event_hp = max(0, min(int(_finite_float(hello.get("event_hp"), 0)), 2000))
+            player.garage = (player.vehicle, player.max_health)
             self.players[player_id] = player
+            self._reseat()
             player.start_sender()
             welcome = {
                 "type": "welcome",
@@ -809,6 +815,8 @@ class BattleState:
             player = self.players.pop(player_id, None)
             if player is not None:
                 player.stop_sender()
+            if self.phase == "waiting":
+                self._reseat()
             if player_id == self.bot_authority_id:
                 self._elect_bot_authority()
             reset = False
@@ -868,10 +876,91 @@ class BattleState:
                 reset = True
             return player, reset
 
+    def _reseat(self):
+        counts = {1: 0, 2: 0}
+        for p in self.players.values():
+            if self.mode in ("coop", "white_tiger"):
+                p.team = 1
+            p.vehicle, p.max_health = p.garage
+            if self.mode == "white_tiger" and p.event_hp:
+                p.vehicle, p.max_health = "ussr:T-34-85", p.event_hp
+            p.health = p.max_health
+            p.slot = counts[p.team]
+            counts[p.team] += 1
+            p.x, p.z, p.yaw = self._spawn_for(p.slot, p.team)
+            p.lobby_ready = False
+
+    def change_room(self, pid, message):
+        with self.lock:
+            if self.phase != "waiting" or pid not in self.players:
+                return "not_waiting"
+            p = self.players[pid]
+            action = message.get("action")
+            if action == "ready":
+                p.lobby_ready = message.get("ready") is True
+            elif action == "team":
+                team = message.get("team")
+                if self.mode in ("coop", "white_tiger") or team not in (1, 2):
+                    return "teams_locked"
+                if sum(q.team == team for q in self.players.values() if q != p) >= 15:
+                    return "team_full"
+                p.team = int(team)
+                self._reseat()
+            elif action == "settings":
+                if pid != min(self.players):
+                    return "owner_only"
+                mode = message.get("mode")
+                name = message.get("map", self.map_name)
+                bots = message.get("bots")
+                if mode not in ("random", "training", "coop", "white_tiger") or name not in MAP_POOL:
+                    return "invalid_settings"
+                if not isinstance(bots, list) or len(bots) != 2 or any(
+                        type(x) is not int or not 0 <= x <= 15 for x in bots):
+                    return "invalid_bot_count"
+                if mode in ("coop", "white_tiger") and len(self.players) > (10 if mode == "white_tiger" else 15):
+                    return "too_many_players"
+                if mode == "white_tiger":
+                    name, bots = "02_malinovka", [0, 1]
+                self.mode, self.map_name, self.bot_counts = mode, name, bots[:]
+                self._reseat()
+            else:
+                return "unknown_action"
+            self.broadcast_lobby()
+            return None
+
+    def _prepare_match(self):
+        humans = list(self.players.values())
+        if self.mode == "white_tiger" and any(
+                p.vehicle.lower() != "ussr:t-34-85" for p in humans):
+            return "select_T-34-85"
+        if not all(getattr(p, "lobby_ready", False) for p in humans):
+            return "not_ready"
+        selected = []
+        for team in (1, 2):
+            used = sum(p.team == team for p in humans)
+            count = self.bot_counts[team - 1]
+            if self.mode == "random":
+                count = max(0, count - used)
+            if used + count > 15:
+                return "team_full"
+            if not used + count:
+                return "empty_team"
+            selected.extend(b for b in self.bot_roster
+                            if b["team"] == team and used <= b["slot"] < used + count)
+        if self.mode == "white_tiger":
+            selected[0].update(name="White Tiger", vehicle="germany:PzVI_Tiger_P",
+                               max_health=15000, damage=750, reload_seconds=15)
+        self.tiger_shot_at = None
+        self.tiger_damage = {}
+        self.bot_roster = selected
+        return None
+
     def lobby_message(self):
         with self.lock:
             return {
                 "type": "roster",
+                "owner": min(self.players, default=None),
+                "mode": self.mode, "bots": self.bot_counts[:],
                 "protocol": PROTOCOL_VERSION,
                 "phase": self.phase,
                 "round_id": self.round_id,
@@ -908,11 +997,13 @@ class BattleState:
                 return None, "player_not_found"
             if self.phase != "waiting":
                 return None, "already_started"
-            if requested_map not in (None, ""):
-                requested_map = str(requested_map)
-                if requested_map not in MAP_POOL:
-                    return None, "invalid_map"
-                self.map_name = requested_map
+            if player_id != min(self.players):
+                return None, "owner_only"
+            if requested_map and requested_map != self.map_name:
+                return None, "apply_settings_first"
+            error = self._prepare_match()
+            if error:
+                return None, error
             connected = [p for p in self.players.values() if p.connected]
             self.phase = "battle"
             timing_now = time.monotonic()
@@ -921,6 +1012,7 @@ class BattleState:
             self._elect_bot_authority()
             return {
                 "type": "battle_start",
+                "mode": self.mode,
                 "protocol": PROTOCOL_VERSION,
                 "round_id": self.round_id,
                 "map": self.map_name,
@@ -1097,6 +1189,9 @@ class BattleState:
                     continue
                 if int(raw.get("slot", identity["slot"])) != identity["slot"]:
                     continue
+                if self.mode == "white_tiger" and (
+                        raw.get("max_health") != 15000 or raw.get("vehicle") != identity["vehicle"]):
+                    return False
                 seen.add(bot_id)
                 max_health = max(1, min(int(_finite_float(raw.get("max_health"), 1000)), 100000))
                 health = max(0, min(int(_finite_float(raw.get("health"), max_health)), max_health))
@@ -1111,6 +1206,8 @@ class BattleState:
                     "profile": self._sanitize_bot_profile(raw.get("profile")),
                     "route": self._sanitize_bot_route(raw.get("route")),
                 }
+                if self.mode == "white_tiger":
+                    entry["white_tiger"] = True
                 state = self._sanitize_bot_state(raw, entry, None)
                 entry.update({
                     "world_pose": True,
@@ -1392,6 +1489,12 @@ class BattleState:
                     continue
                 previous = self.bot_states.get(bot_id)
                 updated = self._sanitize_bot_state(raw, identity, previous)
+                if self.mode == "white_tiger" and previous and updated["fire_seq"] > previous["fire_seq"]:
+                    now = time.monotonic()
+                    if self.tiger_shot_at is not None and now - self.tiger_shot_at < 15:
+                        updated["fire_seq"] = previous["fire_seq"]
+                    else:
+                        self.tiger_shot_at = now
                 self.bot_states[bot_id] = updated
                 accepted = True
                 if (previous is not None and
@@ -1431,6 +1534,8 @@ class BattleState:
             damage = max(0, min(int(_finite_float(message.get("damage"), 0)), 5000))
             applied = min(damage, int(state.get("health", 0)))
             critical = bool(message.get("critical", False))
+            if self.mode == "white_tiger":
+                self.tiger_damage[player_id] = self.tiger_damage.get(player_id, 0) + applied
             state["health"] -= applied
             state["alive"] = state["health"] > 0
             if not state["alive"]:
@@ -1477,6 +1582,8 @@ class BattleState:
                 return False
             self.bot_reported_hits.add(hit_key)
             damage = max(0, min(int(_finite_float(message.get("damage"), 0)), 5000))
+            if self.mode == "white_tiger" and damage > 0 and message.get("shot_result", 2) == 2:
+                damage = 750
             applied = min(damage, target.health)
             critical = bool(message.get("critical", False))
             target.health -= applied
@@ -1781,6 +1888,11 @@ class BattleState:
         with self.lock:
             if self.phase != "battle":
                 return
+            if self.mode == "white_tiger" and not self.battle_result:
+                if self.bot_states and not any(b["health"] > 0 for b in self.bot_states.values()):
+                    self.report_battle_result(self.bot_authority_id, {"winner": 1, "reason": "Tiger destroyed"})
+                elif time.monotonic() >= self.combat_end_at or not any(p.alive for p in self.players.values()):
+                    self.report_battle_result(self.bot_authority_id, {"winner": 2, "reason": "Tiger survived"})
             self.tick += 1
             stage_started = time.perf_counter()
             for player in list(self.players.values()):
@@ -1833,6 +1945,12 @@ class BattleState:
                 "battle_result": self.battle_result,
                 "timing": self._timing_payload(now),
             }
+            if self.mode == "white_tiger":
+                tiger = next(iter(self.bot_states.values()), {})
+                snapshot["tiger"] = {
+                    "hp": tiger.get("health", 15000), "damage": dict(self.tiger_damage),
+                    "reload": max(0, 15 - (now - self.tiger_shot_at)) if self.tiger_shot_at else 0,
+                }
             authority_snapshot_bots = [
                 _wire_bot_state(state, BOT_AUTHORITY_SNAPSHOT_FIELDS)
                 for state in snapshot_bots
@@ -2032,6 +2150,7 @@ class BattleState:
     @staticmethod
     def _public_player(player):
         return {
+            "ready": getattr(player, "lobby_ready", False),
             "id": player.player_id,
             "name": player.name,
             "vehicle": player.vehicle,
@@ -2263,6 +2382,10 @@ class ClientHandler(socketserver.BaseRequestHandler):
             elif message_type == "battle_result":
                 if not state.report_battle_result(player.player_id, message):
                     _server_log("BATTLE RESULT rejected sender=%d" % player.player_id)
+            elif message_type == "room":
+                error = state.change_room(player.player_id, message)
+                if error:
+                    player.send({"type": "start_denied", "code": error})
             elif message_type == "start_battle":
                 start_message, start_error = state.request_start(
                     player.player_id, message.get("map"))

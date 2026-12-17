@@ -449,6 +449,7 @@ class BotPlanner(object):
             result.append({
                 "id": bot_id,
                 "team": _integer(raw.get("team")),
+                "white_tiger": bool(raw.get("white_tiger")),
                 "slot": _integer(raw.get("slot")),
                 "profile": raw.get("profile") if isinstance(raw.get("profile"), dict) else {},
                 "route": raw.get("route") if isinstance(raw.get("route"), dict) else {},
@@ -720,6 +721,22 @@ class BotPlanner(object):
                                      desired * 1.5 + mobility * 210.0))
         return distance
 
+    @staticmethod
+    def _surrounded(bot, contacts):
+        vectors = []
+        for contact in contacts:
+            observers = contact.get("shootable_by_bot_ids")
+            if not contact.get("visible") or (observers is not None and bot["id"] not in observers):
+                continue
+            dx = contact["position"]["x"] - bot["state"]["x"]
+            dz = contact["position"]["z"] - bot["state"]["z"]
+            if math.hypot(dx, dz) > 160:
+                continue
+            if any(x * dx + z * dz < 0 for x, z in vectors):
+                return True
+            vectors.append((dx, dz))
+        return False
+
     def _assign_targets(self, bots, contacts, now):
         """Assign only locally shootable contacts, with a hard focus cap.
 
@@ -752,6 +769,12 @@ class BotPlanner(object):
                 score = 0.0
                 score += contact["health"] / float(max(1, contact["max_health"])) * 28.0
                 score += distance * 0.018
+                if bot.get("white_tiger"):
+                    # Prefer nearby side/rear threats, still gated by the LOS test above.
+                    yaw = _number(bot["state"].get("yaw"))
+                    dx, dz = contact["position"]["x"] - bx, contact["position"]["z"] - bz
+                    facing = (dx * math.sin(yaw) + dz * math.cos(yaw)) / max(distance, 1)
+                    score -= (1 - facing) * max(0, 1 - distance / 200) * 35
                 if distance <= CLOSE_THREAT_DISTANCE:
                     # A point-blank enemy is an immediate self-defence problem, even
                     # while a previous long-range target still owns a short lease.
@@ -1340,6 +1363,12 @@ class BotPlanner(object):
             order["combat_mode"] = "route"
             order["move_position"] = dict(move)
             order["throttle_override"] = None
+        elif bot.get("white_tiger") and self._surrounded(bot, contacts):
+            self._engage_anchors.pop(bot["id"], None)
+            if not self._apply_cover_order(order, bot, focus, personality, now):
+                order["combat_mode"] = "withdraw"
+                order["move_position"] = dict(route_anchor)
+                order["throttle_override"] = None
         elif distance > far_limit:
             self._engage_anchors.pop(bot["id"], None)
             self._cover_states.pop(bot["id"], None)

@@ -124,6 +124,13 @@ def _offh_register_always_update_model(model_obj):
 		pass
 
 
+def white_tiger_player_vehicle():
+	from items import vehicles
+	td = vehicles.VehicleDescr(typeName='ussr:T-34-85')
+	_offh_upgrade_bot_components(td, 'hard')
+	return td
+
+
 def _offh_roll_bot_tier(level=None):
 	return 'hard'
 
@@ -20693,9 +20700,11 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 			if hasattr(td.chassis, 'keys'):
 				LOG_DEBUG('OfflineBattle.td keys:', td.chassis.keys())
 
-		# Sync installed optional devices from g_currentVehicle / inventory onto td
+		# Never attach equipment from the garage tank to the temporary event tank.
 		try:
-			if td is not None:
+			if getattr(getattr(player, '_offhangar_network_client', None), 'mode', None) == 'white_tiger':
+				td = white_tiger_player_vehicle()
+			elif td is not None:
 				_opt_list_td = [None, None, None]
 				from CurrentVehicle import g_currentVehicle as _cv_opt
 				_v_it = getattr(_cv_opt, 'item', None) if _cv_opt is not None else None
@@ -22939,6 +22948,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 				except Exception:
 					pass
 
+				if getattr(getattr(player, '_offhangar_network_client', None), 'mode', None) == 'white_tiger':
+					# Server evaluates destruction and timeout without base capture.
+					return
 				# Get alive vehicles per team
 				vehs_by_team = {1: [], 2: []}
 				_mock_vehicles = globals().get('G_MOCK_VEHICLES', {})
@@ -33604,6 +33616,8 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 								bot_reload = bot_reload * float(getattr(m_veh, '_offh_skill', {}).get('reload_mult', 1.0) or 1.0)
 							except Exception:
 								pass
+							if getattr(m_veh, '_white_tiger', False):
+								bot_reload = 15.0
 							m_veh._offh_last_reload_time = bot_reload
 							# real aiming circle for bots (movement, turns, after-shot, aim time).
 							_bd_on = _bd_cfg_on
@@ -33811,6 +33825,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										BigWorld.time())
 								except Exception:
 									pass
+							if getattr(m_veh, '_white_tiger', False):
+								_tiger_client = getattr(BigWorld.player(), '_offhangar_network_client', None)
+								_ai_ready_to_fire = (_ai_ready_to_fire and m_veh._ai_shoot_timer >= 15.0
+									and getattr(_tiger_client, 'tiger_reload', 0) <= 0)
 							if _ai_ready_to_fire and _ai_shot_clear:
 								m_veh._ai_shoot_timer = 0
 								m_veh._offh_spot_last_shot = float(BigWorld.time())
@@ -39575,6 +39593,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							                0.0, 0.0, sync_filter=False,
 							                attach_servo=False, prime_model=False)
 							e_mock.maxHealth = int(_network_server_state.get('max_health', getattr(td, 'maxHealth', 1000)) or getattr(td, 'maxHealth', 1000))
+							e_mock._white_tiger = (_network_bot_id is not None and
+								getattr(getattr(player, '_offhangar_network_client', None), 'mode', None) == 'white_tiger')
+							if e_mock._white_tiger:
+								e_mock.maxHealth = 15000
 							e_mock.health = int(_network_server_state.get('health', e_mock.maxHealth) or 0)
 							_offh_set_alive(e_mock, bool(_network_server_state.get('alive', True)) and e_mock.health > 0)
 							e_mock.isStarted = True
@@ -40563,6 +40585,10 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 					except Exception:
 						pass
 					_n_per_team = int(_CFG.get('bots_per_team', 15))
+					_room_client = getattr(_pl, '_offhangar_network_client', None)
+					_room = _network_mode_enabled() and getattr(_room_client, 'mode', None)
+					if _room:
+						_n_per_team = 15 if _room_client.bot_roster else 0
 					if _n_per_team <= 0:
 						LOG_NOTE('AUTO-SPAWN skipped: bots_per_team=%d (check offhangar_user/config.json)' % _n_per_team)
 						return
@@ -40885,6 +40911,11 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							if _next_slot not in _reserved_slots:
 								_bot_slots.append(_next_slot)
 							_next_slot += 1
+						if _room:
+							_bot_slots = sorted(slot for team, slot in _bot_identity_by_slot if team == _t)
+							_count = len(_bot_slots)
+							if not _count:
+								continue
 						# Pick the bots' vehicles up front and sort heavy -> arty so the
 						# front rows hold the heavies and artillery sits at the back
 						_veh_names = []
@@ -41315,6 +41346,9 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 							from items import vehicles as _manifest_vehicles
 							_manifest_descriptors = {}
 							for _jt, _jslot, _jbid, _jx, _jy, _jz, _jyw, _jvn, _jname in _jobs:
+								if _room == 'white_tiger':
+									_jvn = 'germany:PzVI_Tiger_P'
+									_jname = 'White Tiger'
 								if _jbid is None or not _jvn:
 									continue
 								_jtd = _manifest_descriptors.get(_jvn)
@@ -41331,7 +41365,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									except Exception:
 										pass
 								_manifest_jobs.append((_jbid, _jt, _jslot, _jvn, _jname,
-									_jtd.maxHealth, _jx, _jy, _jz, _jyw))
+									(15000 if _room == 'white_tiger' else _jtd.maxHealth), _jx, _jy, _jz, _jyw))
 							_pl._offh_vehicle_descriptors = _manifest_descriptors
 							if not publish_bot_manifest(_pl, _manifest_jobs):
 								_pending_manifest = getattr(
@@ -42249,7 +42283,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 
 			try:
 				from gui.mods.offhangar._constants import CONFIG_OPTIONS as _CFG_AS
-				if int(_CFG_AS.get('bots_per_team', 15)) > 0:
+				if _network_mode_enabled() or int(_CFG_AS.get('bots_per_team', 15)) > 0:
 					# Choose and parse the exact lineup while the normal loading page is up.
 					# _auto_spawn_teams keeps actual entity placement behind the configured
 					# terrain-streaming delay.
@@ -44511,6 +44545,8 @@ def _step_on_enqueued(player, vehInvID, cmdName):
 						except Exception: pass
 				if _want_td_enq is None:
 					_want_td_enq = _vehs_enq.VehicleDescr(typeName='ussr:T-34')
+			if getattr(_net_client, 'mode', None) == 'white_tiger':
+				_want_td_enq = white_tiger_player_vehicle()
 			if _want_td_enq is not None:
 				player._offhangar_td = _want_td_enq
 				player.vehicleTypeDescriptor = _want_td_enq
@@ -44547,6 +44583,9 @@ def _step_on_enqueued(player, vehInvID, cmdName):
 					LOG_NOTE('REPLAY_AUTOSTART: forcing map=%s for CLI replay %s' % (_forced, _rp_meta[2]))
 			except Exception:
 				pass
+			if _net_client is not None:
+				_forced = _net_client.map_name
+				gameplay = 'ctf'
 			if _forced:
 				_f_id, _f_name = _offh_resolve_forced_map(_forced, gameplay)
 				if _f_name:
