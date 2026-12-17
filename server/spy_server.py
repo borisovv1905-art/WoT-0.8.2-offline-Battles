@@ -18,7 +18,7 @@ import asyncio
 import json
 import time
 
-PROTOCOL_VERSION = 8
+PROTOCOL_VERSION = 9
 MAP_POOL = ['02_malinovka', '04_himmelsdorf', '05_prohorovka', '01_karelia']
 
 

@@ -20,7 +20,7 @@ from gui.mods.offhangar.logging import LOG_DEBUG, LOG_ERROR, LOG_NOTE
 from gui.mods.offhangar import vehicle_pose
 
 
-PROTOCOL_VERSION = 8
+PROTOCOL_VERSION = 9
 CLIENT_BUILD = '1.8.60-native-experimental-20260815'
 POLL_INTERVAL = 1.0 / 60.0
 INPUT_INTERVAL = 1.0 / 30.0
@@ -384,6 +384,7 @@ class LANClient(object):
 				'name': self.name,
 				'vehicle': self.vehicle,
 				'max_health': self.max_health,
+				'event_hp': self.event_hp,
 			}
 			payload = (json.dumps(hello, separators=(',', ':')) + '\n').encode('utf-8')
 			with self._send_lock:
@@ -878,22 +879,21 @@ class LANClient(object):
 		self._send({'type': 'bot_order_ack', 'revision': revision})
 		return True
 
+	def _update_seat(self, players):
+		for entry in players:
+			if entry.get('id') == self.player_id:
+				self.team = self.player._offhangar_network_team = entry['team']
+				self.slot = self.player._offhangar_network_slot = entry['slot']
+				self.vehicle = str(entry['vehicle'])
+				self.max_health = int(entry['max_health'])
+				break
+
 	def request_start(self, map_name=None):
 		if not self.ready or self.phase != 'waiting':
 			return False
 		self.start_requested = True
 		message = {'type': 'start_battle'}
-		selected_map = map_name
-		if not selected_map and self.player is not None:
-			selected_map = getattr(self.player, '_offhangar_selected_mapId', None)
-		if not selected_map:
-			try:
-				from gui.mods.offhangar._constants import CONFIG_OPTIONS
-				force_map = CONFIG_OPTIONS.get('force_map', '')
-				if force_map:
-					selected_map = force_map
-			except Exception:
-				pass
+		selected_map = self.map_name
 		if selected_map:
 			message['map'] = str(selected_map)
 		if not self._send(message):
@@ -903,30 +903,6 @@ class LANClient(object):
 			str(selected_map or self.map_name)))
 		return True
 
-	def _schedule_auto_start(self):
-		if getattr(self, '_auto_start_scheduled', False):
-			return
-		self._auto_start_scheduled = True
-		from gui.mods.offhangar._constants import CONFIG_OPTIONS
-		queue_time = float(CONFIG_OPTIONS.get('queue_wait_time_seconds', 3.0))
-		queue_time = max(1.5, min(queue_time, 15.0))
-		LOG_NOTE('LAN queue auto-start scheduled in %.1fs' % queue_time)
-
-		def _auto_start_fire():
-			if not self.running or not self.connected or not self.ready:
-				return
-			if getattr(self.player, '_offhangar_queue_cancelled', False):
-				LOG_NOTE('LAN queue auto-start cancelled by player')
-				return
-			if self.phase == 'waiting' and not self.battle_started and not self.start_requested:
-				LOG_NOTE('LAN queue timer expired: auto-requesting battle start!')
-				self.request_start()
-
-		try:
-			BigWorld.callback(queue_time, _auto_start_fire)
-			BigWorld.callback(queue_time + 0.5, _auto_start_fire)
-		except Exception:
-			pass
 
 	def stop(self):
 		self._stop_requested = True
@@ -1211,7 +1187,6 @@ class LANClient(object):
 					if not _is_worker:
 						from gui.mods.offhangar.offline_battle import show_network_waiting_queue_from_server
 						show_network_waiting_queue_from_server(self.player)
-						self._schedule_auto_start()
 						from gui.mods.offhangar.lan_waiting_room import open as open_waiting_room
 						open_waiting_room(self.player)
 						BigWorld.callback(0.25, lambda: _publish_queue_count(
@@ -1219,6 +1194,7 @@ class LANClient(object):
 				except Exception:
 					LOG_ERROR('LAN could not open the queue screen after welcome')
 		elif kind == 'roster':
+			self.room = message
 			players = message.get('players') or []
 			count = len(players)
 			self.phase = message.get('phase') or self.phase
@@ -1226,6 +1202,7 @@ class LANClient(object):
 			self.available_maps = list(message.get('map_pool') or self.available_maps)
 			self.waiting_count = count
 			self.player._offhangar_network_roster = players
+			self._update_seat(players)
 			_publish_queue_count(self.player, count)
 			try:
 				from gui.mods.offhangar.lan_waiting_room import update as update_waiting_room
@@ -1235,13 +1212,6 @@ class LANClient(object):
 			if count != getattr(self.player, '_offhangar_network_roster_count', -1):
 				self.player._offhangar_network_roster_count = count
 				LOG_NOTE('LAN waiting room: %d player(s); choose a map and click START BATTLE' % count)
-			if self.phase == 'waiting':
-				try:
-					import os as _os_wm_ui2
-					if _os_wm_ui2.environ.get('OFFHANGAR_WORKER_MODE') != 'authority_worker':
-						self._schedule_auto_start()
-				except Exception:
-					pass
 		elif kind == 'battle_start':
 			if not _fence_local_health_round(
 					self.player, message.get('round_id')):
@@ -1260,6 +1230,8 @@ class LANClient(object):
 			self.player._offhangar_network_map_name = self.map_name
 			self.bot_roster = message.get('bots') or []
 			self.player_roster = message.get('players') or []
+			self.mode = message.get('mode')
+			self._update_seat(self.player_roster)
 			self.bot_manifest = message.get('bot_manifest') or []
 			self.player._offhangar_network_roster = self.player_roster
 			self.player._offhangar_network_bot_roster = self.bot_roster
@@ -1283,6 +1255,7 @@ class LANClient(object):
 					self.player = active_player
 					if active_player is not None:
 						active_player._offhangar_network_client = self
+						self._update_seat(self.player_roster)
 						active_player._offhangar_network_roster = self.player_roster
 						active_player._offhangar_network_bot_roster = self.bot_roster
 						active_player._offhangar_network_bot_manifest = self.bot_manifest
@@ -1371,6 +1344,10 @@ class LANClient(object):
 			self._load_bot_orders(message)
 			self.player._offhangar_network_snapshot = message
 			_apply_snapshot(self.player, message)
+			if getattr(self, 'mode', None) == 'white_tiger':
+				from gui.mods.offhangar.lan_waiting_room import battle
+				self.tiger_reload = (message.get('tiger') or {}).get('reload', 0)
+				battle(self, message)
 		elif kind == 'events':
 			if not _fence_local_health_round(
 					self.player, message.get('round_id')):
@@ -1622,6 +1599,12 @@ def start_for_player(player):
 	_lan_start_step(cfg, '3_system_message_done')
 	global g_lan_client
 	client = LANClient(player, host, port, name, vehicle, max_health)
+	try:
+		from gui.mods.offhangar.offline_battle import white_tiger_player_vehicle
+		client.event_hp = int(white_tiger_player_vehicle().maxHealth)
+	except Exception as error:
+		LOG_ERROR('T-34-85 unavailable: %s' % error)
+		client.event_hp = 0
 	_lan_start_step(cfg, '4_client_constructed')
 	g_lan_client = client
 	player._offhangar_network_client = client
