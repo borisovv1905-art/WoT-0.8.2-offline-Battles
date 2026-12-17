@@ -31284,7 +31284,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									m_veh._offh_ht_hull_aim = _ht_was_turning
 									# Server policy affects only stationary hull steering, never gun aim.
 									_angle = (_ai_order or {}).get('armor_angle')
-									if (_angle in (0, 15, 25, 35) and _ai_fire_allowed and
+									if (isinstance(_angle, (int, float)) and 0 <= _angle <= 40 and _ai_fire_allowed and
 											_ai_target_id is not None and _enemy_dist >= 75.0 and
 											_ai_order.get('combat_mode') == 'engage' and _face_dist > 1.0):
 										_front = math.atan2(_face_dx, _face_dz)

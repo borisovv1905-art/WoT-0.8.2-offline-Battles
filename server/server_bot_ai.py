@@ -84,6 +84,42 @@ def _point(raw):
     }
 
 
+def load_duelist():
+    if os.environ.get("WOT_RL_ARMOR") != "duel":
+        return None
+    try:
+        path = os.path.join(os.path.dirname(__file__), "..", "rl", "duelist.json")
+        with open(path, encoding="utf-8") as stream:
+            weights = json.load(stream)["weights"]
+        if (isinstance(weights, list) and len(weights) == 66 and
+                all(type(x) in (float, int) and -100 <= x <= 100 for x in weights)):
+            return weights
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def duel_angle(weights, bot, focus, distance):
+    """Match arena.cu for an exposed stationary tank with a visible target."""
+    state = bot["state"]
+    vehicle = str(bot.get("vehicle", "")).lower()
+    if (vehicle not in ("ussr:is-3", "germany:pzvib_tiger_ii") or
+            not 100 <= distance <= 500 or state.get("reload_left") is None or
+            bot["profile"].get("class_tag") != "heavyTank"):
+        return None
+    bearing = math.atan2(focus["position"]["x"] - state["x"],
+                         focus["position"]["z"] - state["z"])
+    angle = abs((state.get("yaw", 0) - bearing + math.pi) % (2 * math.pi) - math.pi)
+    hp = state.get("health", 1) / max(1, state.get("max_health", 1))
+    inputs = (1, hp, state["reload_left"], min(1, math.degrees(angle)/40),
+              1, 1, int(vehicle == "ussr:is-3"), distance/500, 0)
+    yaw = 0.0
+    for j in range(6):
+        hidden = math.tanh(sum(weights[9*j+k]*v for k, v in enumerate(inputs)))
+        yaw += weights[54+j]*hidden
+    return round(20*(1+math.tanh(yaw)))
+
+
 def load_armor_policy():
     if os.environ.get("WOT_RL_ARMOR") != "1":
         return None
@@ -119,6 +155,7 @@ class BotPlanner(object):
 
     def __init__(self):
         self.armor_policy = load_armor_policy()
+        self.duelist = load_duelist()
         self.revision = 0
         self._contacts = {1: {}, 2: {}}
         self._last_orders = None
@@ -483,6 +520,7 @@ class BotPlanner(object):
                 "team": _integer(raw.get("team")),
                 "white_tiger": bool(raw.get("white_tiger")),
                 "slot": _integer(raw.get("slot")),
+                "vehicle": raw.get("vehicle"),
                 "profile": raw.get("profile") if isinstance(raw.get("profile"), dict) else {},
                 "route": raw.get("route") if isinstance(raw.get("route"), dict) else {},
                 "state": state,
@@ -1422,7 +1460,8 @@ class BotPlanner(object):
             order["throttle_override"] = None
         elif distance <= min(fire_range, max(150.0, desired_range * 1.35)):
             if distance >= 75 and not bot.get("white_tiger"):
-                angle = armor_angle(self.armor_policy, profile)
+                angle = (duel_angle(self.duelist, bot, focus, distance) if self.duelist
+                         else armor_angle(self.armor_policy, profile))
                 if angle is not None:
                     order["armor_angle"] = angle
             # A visible enemy inside an effective firing envelope interrupts

@@ -2314,6 +2314,15 @@ def authoritative_bot_order(player, mock):
 	return order
 
 
+def _reload_left(mock):
+	full = _finite_float(getattr(mock, '_offh_last_reload_time', None) or
+		getattr(mock, '_ai_reload_full', None))
+	elapsed = getattr(mock, '_ai_shoot_timer', None)
+	if full <= 0 or elapsed is None:
+		return None
+	return round(max(0.0, min(1.0, 1.0 - _finite_float(elapsed) / full)), 3)
+
+
 def publish_authoritative_bots(player, mocks):
 	"""Send canonical bot pose, gun, shot and HP state at 30 Hz."""
 	if not network_is_authority(player):
@@ -2377,6 +2386,7 @@ def publish_authoritative_bots(player, mocks):
 				'turn_velocity': _finite_float(
 					getattr(mock, '_veh_turn_velocity', 0.0)),
 				'fire_seq': int(getattr(mock, '_network_bot_fire_seq', 0) or 0),
+				'reload_left': _reload_left(mock),
 				'shell_index': int(getattr(mock, '_network_bot_shell_index', 0) or 0),
 				'health': max(0, int(getattr(mock, 'health', 0) or 0)),
 				'killer_bot_id': int(killer_bot_id or 0),

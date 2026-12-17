@@ -1462,6 +1462,8 @@ class BattleState:
             "turn_velocity": round(_clamp(
                 _finite_float(raw.get("turn_velocity")), -10.0, 10.0), 5),
             "fire_seq": fire_seq,
+            "reload_left": (_clamp(_finite_float(raw["reload_left"]), 0, 1)
+                            if raw.get("reload_left") is not None else None),
             "shell_index": max(0, min(int(_finite_float(raw.get("shell_index"), 0)), 9)),
             "health": reported_health,
             "max_health": max_health,

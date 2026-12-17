@@ -1,0 +1,101 @@
+// One thread plays a complete simultaneous duel. Units: seconds, metres, degrees.
+struct Tank {
+    float hp, front, side, slope, pike, turn, forward, reverse, reload, alpha, nearPen, farPen;
+};
+struct State { float hp, cooldown, angle, exposure, blocks, hits, shots; };
+struct Move { float angle, exposure; };
+
+__device__ float random01(unsigned &seed) {
+    seed ^= seed << 13;
+    seed ^= seed >> 17;
+    seed ^= seed << 5;
+    return (seed >> 8) * (1.f / 16777216.f);
+}
+
+__device__ Move decide(const float *w, int kind, Tank t, State a, State b, float distance, bool cover) {
+    // Scripted controls: frontal, previous PPO table for the two profiles, timed peek.
+    if (kind >= 0) {
+        float angle = kind == 0 || t.pike > 0 ? 0.f : 25.f;
+        if (kind == 3) angle = 19.f;
+        if (kind == 4) angle = 14.f;
+        return {angle, kind == 2 && cover && a.cooldown > 2 ? 0.f : 1.f};
+    }
+    float x[] = {1.f, a.hp/t.hp, a.cooldown/t.reload, a.angle/40, a.exposure,
+                 float(b.exposure > 0), t.pike/30, distance/500, float(cover)};
+    float yaw = 0, peek = 0;
+    for (int j=0; j<6; ++j) {
+        float h = 0;
+        for (int k=0; k<9; ++k) h += w[j*9+k]*x[k];
+        h = tanhf(h);
+        yaw += h*w[54+j];
+        peek += h*w[60+j];
+    }
+    return {20.f*(1+tanhf(yaw)), !cover || peek>0 ? 1.f : 0.f};
+}
+
+__device__ float move(State &a, Tank t, Move m) {
+    float delta = fminf(t.turn, fmaxf(-t.turn, m.angle-a.angle));
+    float travel = fminf(t.forward/12, fmaxf(-t.reverse/12, m.exposure-a.exposure));
+    a.angle += delta;
+    a.exposure = fminf(1, fmaxf(0, a.exposure + travel));
+    a.cooldown = fmaxf(0, a.cooldown-1);
+    return fabsf(delta)/40 + fabsf(travel);
+}
+
+__device__ float fire(State &a, Tank gun, State &b, Tank target, float dist,
+                      float motion, unsigned &seed) {
+    // Consume a fixed stream per turn even when no shot is possible.
+    float aim=random01(seed), pen=random01(seed), damage=random01(seed), plate=random01(seed);
+    float impact = fabsf(b.angle + 12*random01(seed)-6);
+    float slope = target.slope + 10*random01(seed)-5;
+    if (a.cooldown>0 || a.exposure<0.7f || b.exposure<0.08f) return 0;
+    a.shots++;
+    a.cooldown = gun.reload;
+    if (aim > (0.98f-dist*0.00042f-0.18f*motion)*sqrtf(b.exposure)) return 0;
+    b.hits++;
+    const float rad=0.017453293f;
+    bool side = plate < sinf(impact*rad)*0.85f;
+    float incidence = side ? 90-impact :
+        acosf(cosf(slope*rad)*cosf((impact-target.pike)*rad))/rad;
+    float armor = (side ? target.side : target.front)/cosf(fmaxf(0,incidence-5)*rad);
+    float power = (gun.nearPen+(gun.farPen-gun.nearPen)*(dist-100)/400)*(0.75f+0.5f*pen);
+    if (incidence>=70 || power<armor) {
+        b.blocks++;
+        return 0;
+    }
+    return fminf(b.hp,gun.alpha*(0.75f+0.5f*damage));
+}
+
+extern "C" __global__ void duel(const Tank *tanks, const float *weights, const int *modes,
+                                float *out, int batch, int count, unsigned seed, int rivals) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=batch*count) return;
+    int row=i/batch, scenario=i%batch;
+    unsigned rng=seed+scenario*2654435761u;
+    if (!rng) rng=1;
+    Tank ta=tanks[scenario%2], tb=tanks[(scenario/2)%2];
+    bool cover=(scenario/4)%2;
+    float dist=100+400*random01(rng);
+    State a={ta.hp,random01(rng)*ta.reload,0,1}, b={tb.hp,random01(rng)*tb.reload,0,1};
+    int rival=(scenario/8)%(4+rivals);
+    int opponent=rival<4 ? rival : -1;
+    const float *other=weights+(rival<4 ? 0 : count+rival-4)*66;
+    int ticks=0, hidden=0;
+    for (;ticks<120 && a.hp>0 && b.hp>0; ++ticks) {
+        Move ma=decide(weights+row*66,modes[row],ta,a,b,dist,cover);
+        Move mb=decide(other,opponent,tb,b,a,dist,cover);
+        float da=move(a,ta,ma), db=move(b,tb,mb);
+        hidden += int(a.exposure < 0.08f);
+        float dealt=fire(a,ta,b,tb,dist,da,rng);
+        float taken=fire(b,tb,a,ta,dist,db,rng);
+        a.hp-=taken;
+        b.hp-=dealt;
+    }
+    int result=int(b.hp<=0)-int(a.hp<=0);
+    float fraction=a.hp/ta.hp-b.hp/tb.hp;
+    float *p=out+i*8;
+    p[0]=result+0.4f*fraction+0.06f*fminf(2,a.blocks*tb.alpha/390)-0.001f*ticks
+         -0.25f*float(a.shots==0)-0.45f*float(a.hp>0 && b.hp>0);
+    p[1]=result>0; p[2]=result<0; p[3]=a.blocks; p[4]=a.hits;
+    p[5]=a.shots; p[6]=tb.hp-b.hp; p[7]=float(hidden)/ticks;
+}
