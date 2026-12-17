@@ -1962,9 +1962,10 @@ class BattleState:
                     "reload": max(0, 15 - (now - self.tiger_shot_at)) if self.tiger_shot_at else 0,
                 }
             if ai_debug is not None and os.getenv("WOT_ROUTE_TRACE") == "1":
-                fields = ("id", "team", "x", "z", "health", "speed", "nav_x", "nav_z", "nav_source")
+                fields = ("id", "team", "x", "z", "health", "speed", "vehicle", "reload_left",
+                          "nav_x", "nav_z", "nav_source")
                 order_fields = ("id", "route_id", "route_index", "combat_mode", "move_position",
-                                "target_kind", "target_id", "armor_angle")
+                                "target_kind", "target_id", "armor_angle", "learned_peek")
                 route_trace = dict(map=self.map_name, tick=self.tick, round=self.round_id,
                                    bots=[_wire_bot_state(b, fields) for b in snapshot_bots],
                                    orders=[_wire_bot_state(o, order_fields)

@@ -1,4 +1,4 @@
-﻿"""Read numeric stats from the local 0.8.2 packed XML vehicle definitions."""
+"""Read numeric stats from the local 0.8.2 packed XML vehicle definitions."""
 from pathlib import Path
 import struct
 
@@ -61,3 +61,51 @@ def profiles(root=ROOT):
                          reload=float(turret["guns"][gun]["reloadTime"]),
                          alpha=shells[shell]["damage"]["armor"], near=near, far=far))
     return rows
+
+
+def fleet(root=ROOT):
+    """Select the highest-HP turret and strongest available standard AP shell."""
+    for nation in ('ussr', 'usa', 'germany', 'france', 'uk', 'china'):
+        folder = root / nation
+        guns = unpack(folder / 'components/guns.xml')['shared']
+        shells = unpack(folder / 'components/shells.xml')
+        for name, info in unpack(folder / 'list.xml').items():
+            if not isinstance(info, dict) or info.get('level', 0) < 5:
+                continue
+            tags = info.get('tags', '').split()
+            kind = next((k for k in ('lightTank', 'mediumTank', 'heavyTank', 'AT-SPG')
+                         if k in tags), None)
+            if not kind:
+                continue
+            tank = unpack(folder / (name + '.xml'))
+            turret = max(tank['turrets0'].values(), key=lambda t: t['maxHealth'])
+            options = []
+            for gun, mount in turret['guns'].items():
+                shared = guns.get(gun, {})
+                for shell, shot in mount.get('shots', shared.get('shots', {})).items():
+                    if shells.get(shell, {}).get('kind') != 'ARMOR_PIERCING':
+                        continue
+                    near, far = map(float, shot['piercingPower'].split())
+                    reload = float(mount.get('reloadTime', shared.get('reloadTime', 0)))
+                    clip = mount.get('clip', shared.get('clip', {}))
+                    if isinstance(clip, dict) and clip.get('count'):
+                        n = int(clip['count'])
+                        reload = (reload + (n-1)*60/float(clip['rate']))/n
+                    if reload > 0:
+                        options.append((near, far, shells[shell]['damage']['armor'], reload))
+                    break
+            if not options:
+                continue
+            near, far, alpha, reload = max(options)
+            hull = tank['hull']
+            front, side, _ = [float(hull['armor'][k]) for k in hull['primaryArmor'].split()]
+            if min(front, side) <= 0:
+                continue
+            pike = name.lower() in ('is-3', 'is-7', 'is8', 'is-8', 'object_268')
+            chassis = list(tank['chassis'].values())[-1]
+            yield nation + ':' + name, kind, dict(
+                hp=hull['maxHealth'] + turret['maxHealth'], front=front, side=side,
+                slope=53 if pike else 45, pike=30 if pike else 0,
+                turn=chassis['rotationSpeed'], forward=float(tank['speedLimits']['forward'])/3.6,
+                reverse=float(tank['speedLimits']['backward'])/3.6, reload=reload,
+                alpha=alpha, near=near, far=far)

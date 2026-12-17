@@ -1,7 +1,9 @@
-﻿"""Run with the local client data and the CUDA environment."""
+"""Run with the local client data and the CUDA environment."""
 import unittest
 import numpy as np
 from gpu import Arena, check, cu, ROOT
+from fleet_train import split, previous, OUTPUT
+import json
 
 
 class GPUChecks(unittest.TestCase):
@@ -20,6 +22,15 @@ class GPUChecks(unittest.TestCase):
             self.assertTrue((a[:, :, 6] <= 1600.01).all())
             self.assertTrue((a[0, :, 7] == 0).all())
             self.assertGreater(a[2, :, 7].mean(), 0)
+            train, test = split(ROOT)
+            self.assertEqual((len(train), len(test)), (119, 30))
+            self.assertTrue(set(x[0] for x in train).isdisjoint(x[0] for x in test))
+            sim.set_tanks([row[2] for row in test])
+            network = json.loads(OUTPUT.read_text())["weights"]
+            result = sim.play([network, network], [-1, -1], 2048, 157, [previous()])
+            np.testing.assert_array_equal(result[0], result[1])
+            self.assertTrue((result[:, :, 3] <= result[:, :, 4]).all())
+            self.assertGreater(result[0, :, 6].mean(), 0)
         finally:
             check(cu.cuCtxDestroy(sim.ctx))
 

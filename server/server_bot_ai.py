@@ -85,13 +85,15 @@ def _point(raw):
 
 
 def load_duelist():
-    if os.environ.get("WOT_RL_ARMOR") != "duel":
+    mode = os.environ.get("WOT_RL_ARMOR")
+    if mode not in ("duel", "fleet"):
         return None
     try:
-        path = os.path.join(os.path.dirname(__file__), "..", "rl", "duelist.json")
+        path = os.path.join(os.path.dirname(__file__), "..", "rl",
+                            "fleet.json" if mode == "fleet" else "duelist.json")
         with open(path, encoding="utf-8") as stream:
             weights = json.load(stream)["weights"]
-        if (isinstance(weights, list) and len(weights) == 66 and
+        if (isinstance(weights, list) and len(weights) == (84 if mode == "fleet" else 66) and
                 all(type(x) in (float, int) and -100 <= x <= 100 for x in weights)):
             return weights
     except (OSError, ValueError, KeyError, TypeError):
@@ -99,25 +101,50 @@ def load_duelist():
     return None
 
 
-def duel_angle(weights, bot, focus, distance):
-    """Match arena.cu for an exposed stationary tank with a visible target."""
+def duel_action(weights, bot, focus, distance, exposure=None):
+    """Match arena.cu. A cover decision requires a client-probed position."""
     state = bot["state"]
     vehicle = str(bot.get("vehicle", "")).lower()
-    if (vehicle not in ("ussr:is-3", "germany:pzvib_tiger_ii") or
-            not 100 <= distance <= 500 or state.get("reload_left") is None or
-            bot["profile"].get("class_tag") != "heavyTank"):
+    if not 100 <= distance <= 500 or state.get("reload_left") is None or bot.get("white_tiger"):
         return None
+    profile = bot["profile"]
+    kind = profile.get("class_tag")
+    fleet = len(weights) == 84
+    if fleet:
+        hull = profile.get("hull_armor")
+        if (kind not in ("heavyTank", "mediumTank", "lightTank", "AT-SPG") or
+                not hull or min(hull[:2]) <= 0 or not state.get("max_health")):
+            return None
+        pike = int(bool(profile.get("has_pike_nose")))
+    elif (vehicle not in ("ussr:is-3", "germany:pzvib_tiger_ii") or
+          kind != "heavyTank" or exposure is not None):
+        return None
+    else:
+        pike = int(vehicle == "ussr:is-3")
     bearing = math.atan2(focus["position"]["x"] - state["x"],
                          focus["position"]["z"] - state["z"])
     angle = abs((state.get("yaw", 0) - bearing + math.pi) % (2 * math.pi) - math.pi)
     hp = state.get("health", 1) / max(1, state.get("max_health", 1))
     inputs = (1, hp, state["reload_left"], min(1, math.degrees(angle)/40),
-              1, 1, int(vehicle == "ussr:is-3"), distance/500, 0)
-    yaw = 0.0
+              1 if exposure is None else exposure, 1, pike, distance/500, int(exposure is not None))
+    yaw = peek = 0.0
     for j in range(6):
-        hidden = math.tanh(sum(weights[9*j+k]*v for k, v in enumerate(inputs)))
+        value = sum(weights[9*j+k]*v for k, v in enumerate(inputs))
+        if fleet:
+            value += weights[66+j]*min(hull[0]/200, 1.5)
+            value += weights[72+j]*min(hull[1]/100, 1.5)
+            value += weights[78+j]*min(state["max_health"]/2000, 1.5)
+        hidden = math.tanh(value)
         yaw += weights[54+j]*hidden
-    return round(20*(1+math.tanh(yaw)))
+        peek += weights[60+j]*hidden
+    return round(20*(1+math.tanh(yaw))), peek > 0
+
+
+def duel_angle(weights, bot, focus, distance):
+    if bot["profile"].get("class_tag") == "AT-SPG":
+        return None
+    action = duel_action(weights, bot, focus, distance)
+    return action[0] if action else None
 
 
 def load_armor_policy():
@@ -1230,6 +1257,14 @@ class BotPlanner(object):
         cover_distance = math.hypot(cover["x"] - bx, cover["z"] - bz)
         peek_distance = math.hypot(peek["x"] - bx, peek["z"] - bz)
         phase = state.get("phase", "approach")
+        action = None
+        if self.duelist and len(self.duelist) == 84 and phase in ("hold", "peek"):
+            distance = math.hypot(focus["position"]["x"] - bx, focus["position"]["z"] - bz)
+            exposure = cover_distance / max(0.1, cover_distance + peek_distance)
+            action = duel_action(self.duelist, bot, focus, distance, exposure)
+            if action is not None:
+                order["learned_peek"] = action[1]
+        reloading = _number(bot["state"].get("reload_left")) > 0.1
         if phase in ("approach", "return") and cover_distance <= 4.5:
             completed_return = phase == "return"
             phase = "hold"
@@ -1239,11 +1274,19 @@ class BotPlanner(object):
             state["phase_until"] = (_number(now) + 0.65 +
                                     personality["patience"] * 1.35)
         elif phase == "hold" and _number(now) >= _number(state.get("phase_until")):
-            phase = "peek"
-            state["phase"] = phase
-            state["phase_until"] = 0.0
+            # Never let a model keep a tank behind cover indefinitely.
+            wait = (action and not action[1] and reloading and
+                    now < state["phase_until"] + 3.0)
+            if not wait:
+                phase = "peek"
+                state["phase"] = phase
+                state["phase_until"] = 0.0
         elif phase == "peek" and peek_distance <= 4.5:
-            if _number(state.get("phase_until")) <= 0.0:
+            if action and not action[1] and reloading:
+                phase = "return"
+                state["phase"] = phase
+                state["phase_until"] = 0.0
+            elif _number(state.get("phase_until")) <= 0.0:
                 state["phase_until"] = (_number(now) + 1.0 +
                                         personality["aggression"] * 1.8)
             elif _number(now) >= _number(state.get("phase_until")):

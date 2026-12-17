@@ -26,6 +26,9 @@ __device__ Move decide(const float *w, int kind, Tank t, State a, State b, float
     for (int j=0; j<6; ++j) {
         float h = 0;
         for (int k=0; k<9; ++k) h += w[j*9+k]*x[k];
+        h += w[66+j]*fminf(t.front/200, 1.5f);
+        h += w[72+j]*fminf(t.side/100, 1.5f);
+        h += w[78+j]*fminf(t.hp/2000, 1.5f);
         h = tanhf(h);
         yaw += h*w[54+j];
         peek += h*w[60+j];
@@ -67,7 +70,7 @@ __device__ float fire(State &a, Tank gun, State &b, Tank target, float dist,
 }
 
 extern "C" __global__ void duel(const Tank *tanks, const float *weights, const int *modes,
-                                float *out, int batch, int count, unsigned seed, int rivals) {
+                                float *out, int batch, int count, unsigned seed, int rivals, int size) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=batch*count) return;
     int row=i/batch, scenario=i%batch;
@@ -75,14 +78,25 @@ extern "C" __global__ void duel(const Tank *tanks, const float *weights, const i
     if (!rng) rng=1;
     Tank ta=tanks[scenario%2], tb=tanks[(scenario/2)%2];
     bool cover=(scenario/4)%2;
+    if (size>2) {
+        // Sorted by HP. Mirror half of each matchup to balance the sides.
+        unsigned pair=seed+(scenario/2)*2654435761u;
+        int first=int(random01(pair)*size);
+        int second=max(0,min(size-1, first+int((random01(pair)-.5f)*size*.42f)));
+        ta=tanks[scenario%2 ? first : second];
+        tb=tanks[scenario%2 ? second : first];
+        ta.slope+=30*random01(rng)-15;
+        tb.slope+=30*random01(rng)-15;
+        cover=(scenario/2)%2;
+    }
     float dist=100+400*random01(rng);
     State a={ta.hp,random01(rng)*ta.reload,0,1}, b={tb.hp,random01(rng)*tb.reload,0,1};
     int rival=(scenario/8)%(4+rivals);
     int opponent=rival<4 ? rival : -1;
-    const float *other=weights+(rival<4 ? 0 : count+rival-4)*66;
+    const float *other=weights+(rival<4 ? 0 : count+rival-4)*84;
     int ticks=0, hidden=0;
     for (;ticks<120 && a.hp>0 && b.hp>0; ++ticks) {
-        Move ma=decide(weights+row*66,modes[row],ta,a,b,dist,cover);
+        Move ma=decide(weights+row*84,modes[row],ta,a,b,dist,cover);
         Move mb=decide(other,opponent,tb,b,a,dist,cover);
         float da=move(a,ta,ma), db=move(b,tb,mb);
         hidden += int(a.exposure < 0.08f);
