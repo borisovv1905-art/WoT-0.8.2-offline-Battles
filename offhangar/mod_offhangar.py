@@ -2407,9 +2407,10 @@ def _offh_patch_techtree():
 		_inv_item_cls = getattr(_tt_ci, '_InventoryItem', None)
 		if _inv_item_cls is not None and not getattr(_inv_item_cls, '_offh_invid_patched', False):
 			_orig_ii_init = _inv_item_cls.__init__
-			def _safe_ii_init(self, itemTypeIdx, id=None, *a, **kw):
-				_orig_ii_init(self, itemTypeIdx, id, *a, **kw)
-				if not hasattr(self, 'inventoryId'):
+			def _safe_ii_init(self, *args, **kwargs):
+				# ResearchPage also constructs items entirely by keyword.
+				_orig_ii_init(self, *args, **kwargs)
+				if not hasattr(self, 'inventoryId') and hasattr(self, 'id'):
 					self.inventoryId = self.id
 			_inv_item_cls.__init__ = _safe_ii_init
 			_inv_item_cls._offh_invid_patched = True
