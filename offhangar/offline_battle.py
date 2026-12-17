@@ -8920,6 +8920,35 @@ def _offh_segment_hits_obb(start, end, centre, yaw, half_length, half_width,
 	return True
 
 
+def _offh_wreck_occludes(origin, direction, target, vehicles, player_id):
+	"""Use the reticle ray for hover and a centre ray for an off-screen lock."""
+	if target is None or origin is None:
+		return False
+	import Math
+	pos = target.position
+	end = Math.Vector3(pos.x, pos.y + 1.35, pos.z)
+	if direction is not None:
+		depth = (end - origin).dot(direction)
+		if depth > 0.0:
+			aim = origin + direction.scale(depth)
+			if (aim - end).length < 3.8:
+				end = aim
+	limit = (end - origin).length
+	for eid, body in vehicles.iteritems():
+		if (eid == player_id or body is target or
+				getattr(body, '_offh_wreck_removed', False) or
+				getattr(body, 'health', 1) > 0):
+			continue
+		try:
+			hit = body.collideSegment(origin, end, True)
+			if hit is not None and 0 <= hit[0] < limit:
+				return True
+		except Exception:
+			# A disappearing wreck can lose its collision model mid-frame.
+			continue
+	return False
+
+
 def _offh_ai_vehicle_blocks_segment(start, end, margin=0.20, exclude_ids=(),
                                     friendly_fire_team=None):
 	"""True if an ally hull or a settled wreck's OBB crosses this 2D segment.
@@ -26865,7 +26894,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 						_gun_state['turret_speed'] = min(abs(diff_yaw) / max(dt, 0.001), _turret_rot_speed)
 
 						# perf: outline scan ~8x/s (was every frame over all bots)
-						player._outl_acc = (getattr(player, '_outl_acc', 9.0) or 9.0) + dt
+						player._outl_acc = getattr(player, '_outl_acc', 9.0) + dt
 						try:
 							gun_dir = shot_point - last_true_gun_pos
 							if player._outl_acc >= 0.12 and gun_dir.length > 0.001:
@@ -26970,6 +26999,23 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 													Math.Vector4(0.0, 1.0, 0.0, 0.5)))
 								except Exception:
 									pass
+
+								_outline_origin = _cam_pos_ol if _cam_pos_ol is not None else last_true_gun_pos
+								_outline_dir = _cam_dir_ol if _cam_dir_ol is not None else gun_dir
+								_lock = getattr(player, '_autoaim_target', None)
+								_wreck_hidden = _offh_wreck_occludes(
+									_outline_origin, _outline_dir, closest_bot, _mock_vehicles, _pvid_ol)
+								if _lock is not None:
+									_lock_hidden = (_wreck_hidden if closest_bot is _lock else
+										_offh_wreck_occludes(_outline_origin, None, _lock, _mock_vehicles, _pvid_ol))
+									if _lock_hidden != getattr(player, '_lock_wreck_hidden', False):
+										if _lock_hidden:
+											BigWorld.wgDelEdgeDetectEntity(_lock.bw_entity)
+										elif getattr(_lock, 'health', 0) > 0 and getattr(_lock, '_spot_visible', True):
+											BigWorld.wgAddEdgeDetectEntity(_lock.bw_entity, 1)
+										player._lock_wreck_hidden = _lock_hidden
+								if _wreck_hidden:
+									closest_bot = None
 
 								# v9.0: Strict 1:1 Vanilla 0.8.2 Target Outline:
 								# - Standing destructible houses (matKind 71..100) and terrain block target outlines!
@@ -38709,6 +38755,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 				if previous is target:
 					return False
 				player._autoaim_target = target
+				player._lock_wreck_hidden = False
 				# v4.41: retail keeps the LOCKED target outlined with the camera
 				# turned away; our edge-detect only followed the crosshair hover,
 				# so looking away killed the glow while the lock itself held.

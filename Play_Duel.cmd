@@ -10,6 +10,19 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+if exist ".venv\pending-duel.json" (
+  powershell.exe -NoProfile -Command "if (Get-Process WorldOfTanks -ErrorAction SilentlyContinue) { exit 1 }"
+  if errorlevel 1 (
+    echo Close World of Tanks before updating the client.
+    pause
+    exit /b 1
+  )
+  "%PY%" -B tools\pending_duel.py
+  if errorlevel 1 (
+    pause
+    exit /b 1
+  )
+)
 start "WoT Duel - local server" /D "%CD%\server" "%PY%" -B lan_battle_server.py --host 127.0.0.1
 "%PY%" -B tools\launcher.py
 if errorlevel 1 pause
