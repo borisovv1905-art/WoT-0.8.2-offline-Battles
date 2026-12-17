@@ -31282,7 +31282,19 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									else:
 										_ht_was_turning = False
 									m_veh._offh_ht_hull_aim = _ht_was_turning
-									if _ht_was_turning:
+									# Server policy affects only stationary hull steering, never gun aim.
+									_angle = (_ai_order or {}).get('armor_angle')
+									if (_angle in (0, 15, 25, 35) and _ai_fire_allowed and
+											_ai_target_id is not None and _enemy_dist >= 75.0 and
+											_ai_order.get('combat_mode') == 'engage' and _face_dist > 1.0):
+										_front = math.atan2(_face_dx, _face_dz)
+										_rel = (m_veh.yaw - _front + math.pi) % (2 * math.pi) - math.pi
+										_goal = _front + math.copysign(math.radians(_angle), _rel)
+										if abs(abs(_rel) - math.radians(_angle)) > 0.06:
+											turn_dir = _ai_driver.steering_turn(_goal, m_veh.yaw, getattr(m_veh, '_veh_turn_velocity', 0.0))
+										else:
+											turn_dir = 0.0
+									elif _ht_was_turning:
 										turn_dir = _ai_driver.steering_turn(_aim_target_yaw, m_veh.yaw, getattr(m_veh, '_veh_turn_velocity', 0.0))
 									else:
 										turn_dir = 0.0

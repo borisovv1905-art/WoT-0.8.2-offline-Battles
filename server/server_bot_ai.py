@@ -7,6 +7,7 @@ contract. Enemy data is accepted only through ``report_contacts``; players and
 bot state are used to validate identities, never to invent a target position.
 """
 
+import json
 import math
 import os
 import sys
@@ -83,10 +84,41 @@ def _point(raw):
     }
 
 
+def load_armor_policy():
+    if os.environ.get("WOT_RL_ARMOR") != "1":
+        return None
+    try:
+        with open(os.path.join(os.path.dirname(__file__), "armor_policy.json")) as stream:
+            data = json.load(stream)
+        if isinstance(data, dict) and data.get("ratios") == [0.25, 0.4, 0.55, 0.7, 0.85]:
+            angles = data.get("angles")
+            if (isinstance(angles, list) and len(angles) == 10 and
+                    all(type(a) is int and a in (0, 15, 25, 35) for a in angles)):
+                return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def armor_angle(policy, profile):
+    """Quantized PPO inference for the ten discrete training observations."""
+    if not policy or profile.get("class_tag") != "heavyTank":
+        return None
+    hull = profile.get("hull_armor")
+    if not hull or not isinstance(profile.get("has_pike_nose"), bool):
+        return None
+    ratio = hull[1] / hull[0]
+    if not 0.25 <= ratio <= 0.85:
+        return None
+    index = min(range(5), key=lambda i: abs(policy["ratios"][i] - ratio))
+    return policy["angles"][index + (5 if profile["has_pike_nose"] else 0)]
+
+
 class BotPlanner(object):
     """Server-side route, focus-fire, and last-contact order coordinator."""
 
     def __init__(self):
+        self.armor_policy = load_armor_policy()
         self.revision = 0
         self._contacts = {1: {}, 2: {}}
         self._last_orders = None
@@ -1389,6 +1421,10 @@ class BotPlanner(object):
             order["move_position"] = dict(route_anchor)
             order["throttle_override"] = None
         elif distance <= min(fire_range, max(150.0, desired_range * 1.35)):
+            if distance >= 75 and not bot.get("white_tiger"):
+                angle = armor_angle(self.armor_policy, profile)
+                if angle is not None:
+                    order["armor_angle"] = angle
             # A visible enemy inside an effective firing envelope interrupts
             # route travel immediately when no client-probed cover manoeuvre is
             # active. Existing cover remains a higher-quality combat action.

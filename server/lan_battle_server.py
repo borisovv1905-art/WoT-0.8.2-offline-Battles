@@ -48,7 +48,7 @@ BOT_ORDER_WIRE_FIELDS = (
     "id", "target_id", "target_kind", "aim_position", "face_position",
     "move_position", "fire_allowed", "combat_mode", "throttle_override",
     "fire_range", "route_id", "route_index", "route_anchor", "shell_index",
-    "defense_base_id",
+    "defense_base_id", "armor_angle",
 )
 BOT_AUTHORITY_SNAPSHOT_FIELDS = (
     "id", "health", "alive", "nav_source", "nav_order_revision",
@@ -1255,6 +1255,13 @@ class BattleState:
         profile = {}
         for key in ("class_tag", "dominant_role"):
             profile[key] = _safe_name(raw.get(key), "unknown")
+        hull = raw.get("hull_armor")
+        if (isinstance(hull, (list, tuple)) and len(hull) >= 2 and
+                isinstance(raw.get("has_pike_nose"), bool)):
+            front, side = (_finite_float(x, 0.0) for x in hull[:2])
+            if 0 < front <= 1000 and 0 < side <= 1000:
+                profile["hull_armor"] = [front, side]
+                profile["has_pike_nose"] = raw["has_pike_nose"]
         roles = raw.get("roles")
         profile["roles"] = {}
         if isinstance(roles, dict):
