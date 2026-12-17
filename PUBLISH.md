@@ -1,8 +1,10 @@
-# Как опубликовать LAN-версию
+# Публикация изменений в форке
+
+**Первая публикация уже выполнена.** [PR №1](https://github.com/borisovv1905-art/WoT-0.8.2-offline-Battles/pull/1) содержит LAN-версию. Для игры используй [инструкцию из main](https://github.com/borisovv1905-art/WoT-0.8.2-offline-Battles/blob/main/PLAY_TOGETHER.md). Ниже сохранены команды первой публикации. Повторять их для игры не нужно.
 
 Команды для PowerShell из папки проекта. При первом запуске можно открыть GitHub Desktop, выбрать форк и открыть терминал репозитория. Результат — отдельная ветка на GitHub. Основная ветка main остаётся на прежней версии.
 
-## Первый push
+## Первый push · архив
 
 ~~~powershell
 git switch feature/holiday-lan
