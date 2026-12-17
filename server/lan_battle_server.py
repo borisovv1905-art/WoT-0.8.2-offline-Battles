@@ -1921,6 +1921,7 @@ class BattleState:
             metrics["navigation_seconds"] = time.perf_counter() - stage_started
             stage_started = time.perf_counter()
             ai_debug = None
+            route_trace = None
             if self.bot_manifest and now >= self.next_bot_ai_log:
                 self.next_bot_ai_log = now + 3.0
                 ai_debug = self.bot_planner.debug_summary(now)
@@ -1960,6 +1961,14 @@ class BattleState:
                     "hp": tiger.get("health", 15000), "damage": dict(self.tiger_damage),
                     "reload": max(0, 15 - (now - self.tiger_shot_at)) if self.tiger_shot_at else 0,
                 }
+            if ai_debug is not None and os.getenv("WOT_ROUTE_TRACE") == "1":
+                fields = ("id", "team", "x", "z", "health", "speed", "nav_x", "nav_z", "nav_source")
+                order_fields = ("id", "route_id", "route_index", "combat_mode", "move_position",
+                                "target_kind", "target_id", "armor_angle")
+                route_trace = dict(map=self.map_name, tick=self.tick, round=self.round_id,
+                                   bots=[_wire_bot_state(b, fields) for b in snapshot_bots],
+                                   orders=[_wire_bot_state(o, order_fields)
+                                           for o in self.bot_orders.get("orders", [])])
             authority_snapshot_bots = [
                 _wire_bot_state(state, BOT_AUTHORITY_SNAPSHOT_FIELDS)
                 for state in snapshot_bots
@@ -1979,6 +1988,13 @@ class BattleState:
              dispatch_order_bytes) = self._wire_order_dispatch()
             metrics["snapshot_seconds"] = time.perf_counter() - stage_started
         stage_started = time.perf_counter()
+        if route_trace is not None:
+            try:
+                path = os.path.join(os.path.dirname(__file__), "routes.jsonl")
+                with open(path, "a", encoding="utf-8") as trace:
+                    trace.write(json.dumps(route_trace, separators=(",", ":")) + "\n")
+            except OSError:
+                pass
         if ai_debug is not None:
             teams = ai_debug["teams"]
             reports = ai_debug["reported"]

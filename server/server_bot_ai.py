@@ -1035,7 +1035,7 @@ class BotPlanner(object):
         }
         self._route_states.pop(donor["id"], None)
 
-    def _route(self, bot, now):
+    def _route(self, bot, now, cruising=True):
         assignment = self._route_assignments.get(bot["id"])
         route = assignment.get("route") if isinstance(assignment, dict) else None
         if not isinstance(route, dict):
@@ -1089,12 +1089,34 @@ class BotPlanner(object):
         point = _point(waypoints[index])
         bx = _number(bot["state"].get("x"))
         bz = _number(bot["state"].get("z"))
-        reached = math.hypot(point["x"] - bx, point["z"] - bz) <= 13.0
+        distance = math.hypot(point["x"] - bx, point["z"] - bz)
+        reached = distance <= 13.0
+        # A baked path can finish beside an inaccessible macro point. Rejoin
+        # the next leg from the actual hull, never from that blocked point.
+        stalled = False
+        if not cruising or index + 1 >= len(waypoints):
+            state.pop("progress", None)
+        else:
+            progress = state.get("progress")
+            if progress is None or now - progress["last"] > 3 or now < progress["last"]:
+                progress = dict(best=distance, since=now, last=now)
+                state["progress"] = progress
+            progress["last"] = now
+            if distance <= progress["best"] - 4.0:
+                progress.update(best=distance, since=now)
+            start = (state["join_anchor"] if state.get("join_index") == index
+                     else _point(waypoints[max(0, index - 1)]))
+            leg = math.hypot(point["x"] - start["x"], point["z"] - start["z"])
+            stalled = (now - progress["since"] >= 15 and
+                       distance <= min(85, leg * 0.55) and not reached)
         # Macro points describe the lane, not parking places.  Tanks keep
         # advancing until combat, safety or the final destination stops them.
-        if reached and index + 1 < len(waypoints):
+        if (reached or stalled) and index + 1 < len(waypoints):
             index += 1
             state["index"] = index
+            state.pop("progress", None)
+            if stalled:
+                state.update(join_index=index, join_anchor=_point(bot["state"]))
             point = _point(waypoints[index])
         if state.get("join_index") == index and isinstance(state.get("join_anchor"), dict):
             anchor = _point(state["join_anchor"])
@@ -1356,7 +1378,9 @@ class BotPlanner(object):
 
     def _order_for(self, bot, index, count, focus, contacts, now,
                    travel_override=None):
-        route_id, route_index, move, route_anchor = self._route(bot, now)
+        cruising = (focus is None and travel_override is None and
+                    bot["profile"].get("class_tag") != "SPG")
+        route_id, route_index, move, route_anchor = self._route(bot, now, cruising)
         profile = dict(bot["profile"])
         desired_range = max(10.0, _number(profile.get("desired_range"), 180.0))
         fire_range = max(desired_range, _number(profile.get("fire_range"), 500.0))
