@@ -30069,9 +30069,6 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 										_ai_order = _order_cache[2]
 										if not _order_cache_fresh:
 											_offh_perf_count('order_deferred')
-									elif not _order_refresh_now and _order_cache is not None:
-										_ai_order = _order_cache[2]
-										_offh_perf_count('order_deferred')
 									else:
 										_offh_perf_count('order_refresh')
 										if _order_source == 'network':
@@ -30128,9 +30125,15 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 													_ai_now, eid, _order_interval, 1,
 													_order_cache is None),
 												_ai_order)
+									if _order_source == 'network' and _ai_order is not None:
+										from gui.mods.offhangar.network_battle import current_network_order
+										if not current_network_order(player, m_veh, _ai_order):
+											m_veh._offh_ai_order_cache = None
+											_ai_order = None
 									if _ai_order is None:
 										_prev_good = getattr(m_veh, '_offh_last_good_order', None)
-										if isinstance(_prev_good, dict):
+										if (_order_source == 'local' and isinstance(_prev_good, dict) and
+												'_network_source' not in _prev_good):
 											_ai_order = _prev_good
 										else:
 											_hold = (m_veh.position.x, m_veh.position.y, m_veh.position.z)
@@ -30152,7 +30155,7 @@ def _try_spawn_battle_avatar_stub(player, cmdName):
 									_ai_fire_range = float(_ai_order.get('fire_range', 550.0))
 									_ai_target_id = _ai_order.get('target_id')
 									_retal_until = float(getattr(m_veh, '_offh_retaliate_player_until', 0.0) or 0.0)
-									if _retal_until > float(_ai_now) and _player_vehicle_id is not None:
+									if _order_source == 'local' and _retal_until > float(_ai_now) and _player_vehicle_id is not None:
 										_p_ret_mv = mock_vehicles.get(int(_player_vehicle_id))
 										if _p_ret_mv is not None and getattr(_p_ret_mv, 'isAlive', True) and (getattr(_p_ret_mv, 'health', 0) or 0) > 0 and getattr(_p_ret_mv, 'position', None) is not None:
 											_p_ret_pos = (float(_p_ret_mv.position.x), float(_p_ret_mv.position.y), float(_p_ret_mv.position.z))

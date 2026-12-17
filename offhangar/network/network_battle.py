@@ -2202,6 +2202,21 @@ def _bot_projectile_speed(mock):
 		return 0.0
 
 
+def current_network_order(player, mock, order):
+	"""Never reuse a firing solution after handoff, replacement or despawn."""
+	if not network_is_authority(player):
+		return False
+	client = player._offhangar_network_client
+	raw = client.bot_orders.get(getattr(mock, '_network_bot_id', None))
+	if raw is None or order.get('_network_source') is not raw:
+		return False
+	if order.get('target_id') is None:
+		return not order.get('fire_allowed')
+	target = (_offline_mocks() or {}).get(order['target_id'])
+	return (target is not None and target is order.get('_network_target') and
+			getattr(target, 'isAlive', True) and getattr(target, 'health', 0) > 0)
+
+
 def authoritative_bot_order(player, mock):
 	"""Return one server order converted from shared to loaded-map coordinates."""
 	if not network_is_authority(player) or mock is None:
@@ -2241,6 +2256,10 @@ def authoritative_bot_order(player, mock):
 					float(world.x), float(world.y), float(world.z))
 		mock._offh_network_world_order_cache = (cache_key, base_order)
 	order = dict(base_order)
+	# Keep wire identity in raw. Combat dictionaries use local entity ids only.
+	order['_network_source'] = raw
+	order['target_id'] = None
+	order['fire_allowed'] = False
 	# The server selects who the bot may engage; the authority client owns the
 	# rendered simulation and therefore has the freshest exact pose. Aim a
 	# currently visible target at its live local mock, as the original offline AI
@@ -2259,8 +2278,9 @@ def authoritative_bot_order(player, mock):
 				target = _find_bot(target_id)
 		except Exception:
 			target = None
-		if (target is not None and getattr(target, 'isAlive', True) and
-				getattr(target, 'health', 1) > 0):
+		if (target is not None and target is not mock and
+				getattr(target, 'isAlive', True) and getattr(target, 'health', 0) > 0 and
+				(_offline_mocks() or {}).get(target.id) is target):
 			try:
 				position = target.position
 				live_position = (
@@ -2282,6 +2302,9 @@ def authoritative_bot_order(player, mock):
 				order['target_velocity'] = target_velocity
 				if order.get('combat_mode') == 'advance_contact':
 					order['move_position'] = live_position
+				order['target_id'] = target.id
+				order['_network_target'] = target
+				order['fire_allowed'] = True
 			except Exception:
 				order['fire_allowed'] = False
 		else:
