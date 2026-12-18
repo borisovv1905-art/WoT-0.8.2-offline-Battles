@@ -2,6 +2,7 @@
 setlocal
 cd /d "%~dp0"
 set "WOT_RL_ARMOR=fleet"
+if /i "%~1"=="--candidate" set "WOT_RL_ARMOR=fleet_v2"
 set "WOT_ROUTE_TRACE=1"
 set "PY=%CD%\.venv\Scripts\python.exe"
 "%PY%" -B -c "import sys; sys.path.insert(0,'server'); from server_bot_ai import BotPlanner; sys.exit(0 if BotPlanner().duelist else 1)"

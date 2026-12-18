@@ -1,4 +1,4 @@
-﻿"""LAN decisions must be bounded and preserve existing safety gates."""
+"""LAN decisions must be bounded and preserve existing safety gates."""
 import os
 import unittest
 from unittest.mock import patch
@@ -15,6 +15,13 @@ class FleetTests(unittest.TestCase):
                         state=dict(x=0, z=0, health=1200, max_health=1350, reload_left=.8),
                         profile=dict(class_tag="mediumTank", hull_armor=[102, 76]))
         self.enemy = dict(id=7, target_kind="human", visible=True, position=dict(x=0, z=150))
+
+    def test_candidate_is_opt_in(self):
+        with patch.dict(os.environ, WOT_RL_ARMOR="fleet_v2"):
+            candidate = BotPlanner().duelist
+        self.assertEqual(len(candidate), 84)
+        self.assertNotEqual(candidate, self.ai.duelist)
+        self.assertIn(duel_angle(candidate, self.bot, self.enemy, 150), range(41))
 
     def test_allowed_vehicles(self):
         for kind in ("heavyTank", "mediumTank", "lightTank", "AT-SPG", "SPG"):

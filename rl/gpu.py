@@ -53,14 +53,15 @@ class Arena:
         if len(self.tanks) < 2 or not np.isfinite(self.tanks).all():
             raise ValueError('Bad vehicle data')
 
-    def play(self, weights, modes, batch, seed, rivals=()):
+    def play(self, weights, modes, batch, seed, rivals=(), details=False):
         count = len(modes)
         ws = np.ascontiguousarray([*weights, *rivals], dtype='f4')
         if ws.shape == (count + len(rivals), 66):
             ws = np.pad(ws, ((0, 0), (0, 18)))
         if ws.shape != (count + len(rivals), 84) or batch < 1:
             raise ValueError("Invalid population dimensions")
-        out = np.empty((count, batch, 8), dtype='f4')
+        stride = 14 if details else 8
+        out = np.empty((count, batch, stride), dtype='f4')
         arrays = (self.tanks, ws, np.array(modes, dtype='i4'), out)
         buffers = []
         try:
@@ -70,7 +71,7 @@ class Arena:
                 if a is not out:
                     check(cu.cuMemcpyHtoD(ptr, a.ctypes.data, a.nbytes))
             args = [ctypes.c_uint64(int(p)) for p in buffers]
-            args += [ctypes.c_uint32(n) for n in (batch, count, seed, len(rivals), len(self.tanks))]
+            args += [ctypes.c_uint32(n) for n in (batch, count, seed, len(rivals), len(self.tanks), stride)]
             pointers = np.array([ctypes.addressof(a) for a in args], dtype=np.uintp)
             check(cu.cuLaunchKernel(self.kernel, (count*batch+127)//128, 1, 1,
                                     128, 1, 1, 0, 0, pointers.ctypes.data, 0))

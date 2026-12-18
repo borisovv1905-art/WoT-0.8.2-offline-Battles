@@ -86,14 +86,16 @@ def _point(raw):
 
 def load_duelist():
     mode = os.environ.get("WOT_RL_ARMOR")
-    if mode not in ("duel", "fleet"):
+    models = {"duel": ("duelist.json", 66), "fleet": ("fleet.json", 84),
+              "fleet_v2": ("fleet_v2.json", 84)}
+    if mode not in models:
         return None
+    filename, size = models[mode]
     try:
-        path = os.path.join(os.path.dirname(__file__), "..", "rl",
-                            "fleet.json" if mode == "fleet" else "duelist.json")
+        path = os.path.join(os.path.dirname(__file__), "..", "rl", filename)
         with open(path, encoding="utf-8") as stream:
             weights = json.load(stream)["weights"]
-        if (isinstance(weights, list) and len(weights) == (84 if mode == "fleet" else 66) and
+        if (isinstance(weights, list) and len(weights) == size and
                 all(type(x) in (float, int) and -100 <= x <= 100 for x in weights)):
             return weights
     except (OSError, ValueError, KeyError, TypeError):

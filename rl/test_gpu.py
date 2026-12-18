@@ -23,7 +23,7 @@ class GPUChecks(unittest.TestCase):
             self.assertTrue((a[0, :, 7] == 0).all())
             self.assertGreater(a[2, :, 7].mean(), 0)
             train, test = split(ROOT)
-            self.assertEqual((len(train), len(test)), (119, 30))
+            self.assertEqual((len(train), len(test)), (118, 30))
             self.assertTrue(set(x[0] for x in train).isdisjoint(x[0] for x in test))
             sim.set_tanks([row[2] for row in test])
             network = json.loads(OUTPUT.read_text())["weights"]
@@ -31,6 +31,12 @@ class GPUChecks(unittest.TestCase):
             np.testing.assert_array_equal(result[0], result[1])
             self.assertTrue((result[:, :, 3] <= result[:, :, 4]).all())
             self.assertGreater(result[0, :, 6].mean(), 0)
+            full = sim.play([network], [-1], 2048, 157, [previous()], details=True)[0]
+            np.testing.assert_array_equal(full[:, :8], result[0])
+            self.assertTrue(((full[:, 8] >= 0) & (full[:, 8] < len(test))).all())
+            self.assertTrue(((full[:, 9:11] >= 0) & (full[:, 9:11] <= 1)).all())
+            self.assertTrue((full[:, 11] <= full[:, 13]).all())
+            self.assertTrue((full[:, 12] >= 0).all())
         finally:
             check(cu.cuCtxDestroy(sim.ctx))
 

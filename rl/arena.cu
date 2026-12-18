@@ -70,20 +70,22 @@ __device__ float fire(State &a, Tank gun, State &b, Tank target, float dist,
 }
 
 extern "C" __global__ void duel(const Tank *tanks, const float *weights, const int *modes,
-                                float *out, int batch, int count, unsigned seed, int rivals, int size) {
+                                float *out, int batch, int count, unsigned seed, int rivals, int size, int stride) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=batch*count) return;
     int row=i/batch, scenario=i%batch;
     unsigned rng=seed+scenario*2654435761u;
     if (!rng) rng=1;
-    Tank ta=tanks[scenario%2], tb=tanks[(scenario/2)%2];
+    int vehicle=scenario%2;
+    Tank ta=tanks[vehicle], tb=tanks[(scenario/2)%2];
     bool cover=(scenario/4)%2;
     if (size>2) {
         // Sorted by HP. Mirror half of each matchup to balance the sides.
         unsigned pair=seed+(scenario/2)*2654435761u;
         int first=int(random01(pair)*size);
         int second=max(0,min(size-1, first+int((random01(pair)-.5f)*size*.42f)));
-        ta=tanks[scenario%2 ? first : second];
+        vehicle=scenario%2 ? first : second;
+        ta=tanks[vehicle];
         tb=tanks[scenario%2 ? second : first];
         ta.slope+=30*random01(rng)-15;
         tb.slope+=30*random01(rng)-15;
@@ -94,12 +96,14 @@ extern "C" __global__ void duel(const Tank *tanks, const float *weights, const i
     int rival=(scenario/8)%(4+rivals);
     int opponent=rival<4 ? rival : -1;
     const float *other=weights+(rival<4 ? 0 : count+rival-4)*84;
-    int ticks=0, hidden=0;
+    int ticks=0, hidden=0, missedWindow=0;
     for (;ticks<120 && a.hp>0 && b.hp>0; ++ticks) {
         Move ma=decide(weights+row*84,modes[row],ta,a,b,dist,cover);
         Move mb=decide(other,opponent,tb,b,a,dist,cover);
         float da=move(a,ta,ma), db=move(b,tb,mb);
         hidden += int(a.exposure < 0.08f);
+        // Allow approach time and tactical withdrawal against a loaded gun.
+        missedWindow += int(a.cooldown<=0 && b.exposure>=0.7f && b.cooldown>2 && a.exposure<0.7f);
         float dealt=fire(a,ta,b,tb,dist,da,rng);
         float taken=fire(b,tb,a,ta,dist,db,rng);
         a.hp-=taken;
@@ -107,9 +111,13 @@ extern "C" __global__ void duel(const Tank *tanks, const float *weights, const i
     }
     int result=int(b.hp<=0)-int(a.hp<=0);
     float fraction=a.hp/ta.hp-b.hp/tb.hp;
-    float *p=out+i*8;
+    float *p=out+i*stride;
     p[0]=result+0.4f*fraction+0.06f*fminf(2,a.blocks*tb.alpha/390)-0.001f*ticks
          -0.25f*float(a.shots==0)-0.45f*float(a.hp>0 && b.hp>0);
     p[1]=result>0; p[2]=result<0; p[3]=a.blocks; p[4]=a.hits;
     p[5]=a.shots; p[6]=tb.hp-b.hp; p[7]=float(hidden)/ticks;
+    if (stride==14) {
+        p[8]=vehicle; p[9]=1-a.hp/ta.hp; p[10]=1-b.hp/tb.hp;
+        p[11]=missedWindow; p[12]=a.blocks*tb.alpha; p[13]=ticks;
+    }
 }
