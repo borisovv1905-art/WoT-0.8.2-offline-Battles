@@ -81,7 +81,11 @@ class Team(CudaKernel):
 CONTINUED = HERE / 'team_continued.json'
 
 
-def train(sim, generations, resume=False):
+def continuation(seed):
+    return CONTINUED if seed == 20261220 else HERE / f'team_continued_{seed}.json'
+
+
+def train(sim, generations, resume=False, seed=20261220):
     rng = np.random.default_rng(20261219)
     mean, std = np.zeros(24), np.ones(24)
     rivals = [RUSH]
@@ -89,7 +93,7 @@ def train(sim, generations, resume=False):
         parent = json.loads(MODEL.read_text())
         mean = np.array(parent['weights'])
         std.fill(.35)
-        rng = np.random.default_rng(20261220)
+        rng = np.random.default_rng(seed)
         rivals.append(mean.copy())
     snapshots = []
     best = -np.inf
@@ -107,12 +111,12 @@ def train(sim, generations, resume=False):
                 champion = dict(generation=g, weights=mean.round(7).tolist(), steps=generations)
             print(g, 'validation', val[:5], flush=True)
     if resume:
-        champion.update(parent_generation=parent['generation'], parent_steps=parent['steps'])
-    (CONTINUED if resume else MODEL).write_text(json.dumps(champion)+'\n', encoding='ascii')
+        champion.update(seed=seed, parent_generation=parent['generation'], parent_steps=parent['steps'])
+    (continuation(seed) if resume else MODEL).write_text(json.dumps(champion)+'\n', encoding='ascii')
 
 
-def compare(sim):
-    old, new = [json.loads(p.read_text())['weights'] for p in (MODEL, CONTINUED)]
+def compare(sim, run_seed=20261220):
+    old, new = [json.loads(p.read_text())['weights'] for p in (MODEL, continuation(run_seed))]
     for seed in (7149301, 42051873):
         rows = np.concatenate([sim.play([old, new], 8192, seed+i, [RUSH],
                                         fixed=i, test=True) for i in range(4)], axis=1)
@@ -152,13 +156,14 @@ if __name__ == '__main__':
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--resume', action='store_true',
                         help='Start from team.json weights and save separately')
+    parser.add_argument('--resume-seed', type=int, default=20261220)
     args = parser.parse_args()
     sim = Team(args.root)
     try:
         if args.train > 0:
-            train(sim, args.train, args.resume)
+            train(sim, args.train, args.resume, args.resume_seed)
         if args.resume:
-            compare(sim)
+            compare(sim, args.resume_seed)
         else:
             evaluate(sim)
     finally:
