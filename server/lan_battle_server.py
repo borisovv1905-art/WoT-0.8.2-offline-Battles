@@ -2217,6 +2217,13 @@ class ClientHandler(socketserver.BaseRequestHandler):
                 buffer += chunk
             line, _, buffer = buffer.partition(b"\n")
             hello = json.loads(line.decode("utf-8"))
+            if hello == {"type": "status"}:
+                with server.state.lock:
+                    status = {"type": "status", "protocol": PROTOCOL_VERSION,
+                              "client_build": CLIENT_BUILD, "phase": server.state.phase,
+                              "players": len(server.state.players)}
+                self._send_raw(conn, status)
+                return
             if (not isinstance(hello, dict) or hello.get("type") != "hello" or
                     int(hello.get("protocol", -1)) != PROTOCOL_VERSION):
                 self._send_raw(conn, {"type": "error", "code": "protocol", "message": "protocol mismatch"})
@@ -2556,8 +2563,10 @@ def main():
     parser.add_argument("--port", type=int, default=28782, help="TCP port (default: 28782)")
     parser.add_argument("--map", dest="map_name", default=DEFAULT_MAP, help="map name, or server_random (default: server chooses one)")
     parser.add_argument("--max-players", type=int, default=30, help="maximum connected clients")
+    parser.add_argument("--no-firewall", action="store_true", help="skip Windows firewall setup")
     args = parser.parse_args()
-    _ensure_windows_firewall_rule(args.port)
+    if not args.no_firewall:
+        _ensure_windows_firewall_rule(args.port)
     run_server(args.host, args.port, args.map_name, args.max_players)
 
 

@@ -143,6 +143,14 @@ class TcpTests(unittest.TestCase):
                             return obj
                     self.fail(kind)
                 try:
+                    with socket.create_connection(server.server_address, timeout=3) as probe:
+                        with probe.makefile("rwb", buffering=0) as stream:
+                            send(stream, type="status")
+                            status = receive(stream, "status")
+                            self.assertEqual(status["protocol"], lan.PROTOCOL_VERSION)
+                            self.assertEqual(status["client_build"], lan.CLIENT_BUILD)
+                            self.assertEqual(status["players"], 0)
+                            self.assertEqual(state.next_id, 1)
                     for i in range(count):
                         sock = socket.create_connection(server.server_address, timeout=3)
                         f = sock.makefile("rwb", buffering=0)

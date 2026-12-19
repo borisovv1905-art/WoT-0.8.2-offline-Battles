@@ -96,6 +96,8 @@ def open(player):
 	_status = ''
 	client = _active
 
+	last_update = [0.0]
+
 	def poll():
 		global _status
 		if _active is not client:
@@ -103,6 +105,9 @@ def open(player):
 		if not client.running or client.phase != 'waiting':
 			close()
 			return
+		if time.time() - last_update[0] >= 2.0:
+			update()
+			last_update[0] = time.time()
 		if os.path.isfile(_request):
 			try:
 				with io.open(_request, 'rb') as stream:
@@ -125,7 +130,7 @@ def open(player):
 def update(player=None):
 	if _active is not None:
 		data = dict(getattr(_active, 'room', {}))
-		data.update(me=_active.player_id, status=_status)
+		data.update(me=_active.player_id, status=_status, host=_active.host)
 		_write(data)
 
 
