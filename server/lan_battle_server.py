@@ -36,7 +36,7 @@ from server_bot_navigation import BotPathResolver
 
 
 PROTOCOL_VERSION = 9
-CLIENT_BUILD = "1.8.60-native-experimental-20260815"
+CLIENT_BUILD = "1.8.60-lan-room-2"
 TICK_HZ = 30.0
 SERVER_PERF_LOG_SECONDS = 5.0
 PREBATTLE_COUNTDOWN_SECONDS = 30.0
@@ -560,6 +560,8 @@ class BattleState:
         self.map_option = map_name
         self.map_name = self._choose_map()
         self.max_players = max(1, min(int(max_players), 30))
+        self.owner = None
+        self.next_latency = 0.0
         self.mode = "random"
         self.bot_counts = [15, 15]
         self.players: Dict[int, Player] = {}
@@ -766,6 +768,8 @@ class BattleState:
             player.event_hp = max(0, min(int(_finite_float(hello.get("event_hp"), 0)), 2000))
             player.garage = (player.vehicle, player.max_health)
             self.players[player_id] = player
+            if self.owner is None:
+                self.owner = player_id
             self._reseat()
             player.start_sender()
             welcome = {
@@ -815,6 +819,8 @@ class BattleState:
             player = self.players.pop(player_id, None)
             if player is not None:
                 player.stop_sender()
+                if self.owner == player_id:
+                    self.owner = min(self.players, default=None)
             if self.phase == "waiting":
                 self._reseat()
             if player_id == self.bot_authority_id:
@@ -828,7 +834,7 @@ class BattleState:
                 self.next_id = 1
                 self.next_balanced_team = random.choice((1, 2))
                 self.tick = 0
-                self.map_name = self._choose_map()
+                self.map_name = "02_malinovka" if self.mode == "white_tiger" else self._choose_map()
                 self.bot_roster = self._new_bot_roster()
                 self.bot_authority_id = None
                 self.bot_manifest = []
@@ -896,18 +902,35 @@ class BattleState:
                 return "not_waiting"
             p = self.players[pid]
             action = message.get("action")
-            if action == "ready":
+            if action in ("kick", "transfer", "move"):
+                if pid != self.owner:
+                    return "owner_only"
+                target = message.get("target")
+                if type(target) is not int or target not in self.players or target == pid:
+                    return "invalid_target"
+                p = self.players[target]
+            if action == "transfer":
+                self.owner = target
+            elif action == "kick":
+                self.remove_player(target, expected_player=p)
+                try:
+                    p.conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            elif action == "ready":
                 p.lobby_ready = message.get("ready") is True
-            elif action == "team":
+            elif action in ("team", "move"):
                 team = message.get("team")
                 if self.mode in ("coop", "white_tiger") or team not in (1, 2):
                     return "teams_locked"
+                if p.team == team:
+                    return None
                 if sum(q.team == team for q in self.players.values() if q != p) >= 15:
                     return "team_full"
                 p.team = int(team)
                 self._reseat()
             elif action == "settings":
-                if pid != min(self.players):
+                if pid != self.owner:
                     return "owner_only"
                 mode = message.get("mode")
                 name = message.get("map", self.map_name)
@@ -955,11 +978,26 @@ class BattleState:
         self.bot_roster = selected
         return None
 
+    def report_latency(self, player, value):
+        # Called under the dispatch lock. RTT is for display only.
+        if self.phase != "waiting" or type(value) is not int or not 0 <= value <= 60000:
+            return
+        now = time.monotonic()
+        player.latency = (now, value)
+        if now >= self.next_latency:
+            self.next_latency = now + 2
+            samples = {}
+            for p in self.players.values():
+                stamp, ms = getattr(p, "latency", (0, None))
+                if ms is not None and now - stamp < 6:
+                    samples[str(p.player_id)] = ms
+            self.broadcast({"type": "latency", "samples": samples})
+
     def lobby_message(self):
         with self.lock:
             return {
                 "type": "roster",
-                "owner": min(self.players, default=None),
+                "owner": self.owner,
                 "mode": self.mode, "bots": self.bot_counts[:],
                 "protocol": PROTOCOL_VERSION,
                 "phase": self.phase,
@@ -997,7 +1035,7 @@ class BattleState:
                 return None, "player_not_found"
             if self.phase != "waiting":
                 return None, "already_started"
-            if player_id != min(self.players):
+            if player_id != self.owner:
                 return None, "owner_only"
             if requested_map and requested_map != self.map_name:
                 return None, "apply_settings_first"
@@ -2217,6 +2255,13 @@ class ClientHandler(socketserver.BaseRequestHandler):
                 buffer += chunk
             line, _, buffer = buffer.partition(b"\n")
             hello = json.loads(line.decode("utf-8"))
+            if hello == {"type": "status"}:
+                with server.state.lock:
+                    status = {"type": "status", "protocol": PROTOCOL_VERSION,
+                              "client_build": CLIENT_BUILD, "phase": server.state.phase,
+                              "players": len(server.state.players)}
+                self._send_raw(conn, status)
+                return
             if (not isinstance(hello, dict) or hello.get("type") != "hello" or
                     int(hello.get("protocol", -1)) != PROTOCOL_VERSION):
                 self._send_raw(conn, {"type": "error", "code": "protocol", "message": "protocol mismatch"})
@@ -2408,6 +2453,7 @@ class ClientHandler(socketserver.BaseRequestHandler):
                     ))
                     state.broadcast(start_message)
             elif message_type == "ping":
+                state.report_latency(player, message.get("rtt_ms"))
                 player.send({
                     "type": "pong",
                     "seq": message.get("seq"),
@@ -2556,8 +2602,10 @@ def main():
     parser.add_argument("--port", type=int, default=28782, help="TCP port (default: 28782)")
     parser.add_argument("--map", dest="map_name", default=DEFAULT_MAP, help="map name, or server_random (default: server chooses one)")
     parser.add_argument("--max-players", type=int, default=30, help="maximum connected clients")
+    parser.add_argument("--no-firewall", action="store_true", help="skip Windows firewall setup")
     args = parser.parse_args()
-    _ensure_windows_firewall_rule(args.port)
+    if not args.no_firewall:
+        _ensure_windows_firewall_rule(args.port)
     run_server(args.host, args.port, args.map_name, args.max_players)
 
 

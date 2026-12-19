@@ -58,6 +58,45 @@ class RoomTests(unittest.TestCase):
         self.assertEqual(self.s.lobby_message()["owner"], 2)
         self.assertEqual(self.s.request_start(2)[1], "not_ready")
 
+    def test_moderation(self):
+        self.join(3)
+        room = self.s.change_room
+        for action in ("move", "kick", "transfer"):
+            self.assertEqual(room(2, dict(action=action, target=1)), "owner_only")
+            for target in (1, 99, True, [], None):
+                self.assertEqual(room(1, dict(action=action, target=target)), "invalid_target")
+        self.ready()
+        team = 3 - self.s.players[2].team
+        self.assertIsNone(room(1, dict(action="move", target=2, team=team)))
+        self.assertEqual(self.s.players[2].team, team)
+        self.assertFalse(any(p.lobby_ready for p in self.s.players.values()))
+        self.assertIsNone(room(1, dict(action="transfer", target=2)))
+        self.assertEqual(self.s.lobby_message()["owner"], 2)
+        self.assertEqual(self.s.request_start(1)[1], "owner_only")
+        self.assertEqual(self.settings("training", [0, 0]), "owner_only")
+        self.assertIsNone(self.settings("coop", [0, 2], 2))
+        self.assertEqual(room(2, dict(action="move", target=1, team=2)), "teams_locked")
+        old = self.s.players[3]
+        self.assertIsNone(room(2, dict(action="kick", target=3)))
+        old.conn.shutdown.assert_called_once()
+        self.assertNotIn(3, self.s.players)
+        self.ready()
+        self.assertIsNone(self.s.request_start(2)[1])
+        self.assertEqual(room(2, dict(action="kick", target=1)), "not_waiting")
+
+    def test_latency(self):
+        self.join(2)
+        with patch.object(self.s, "broadcast") as send:
+            for invalid in (None, True, -1, 999999, "12"):
+                self.s.report_latency(self.s.players[1], invalid)
+            send.assert_not_called()
+            self.s.report_latency(self.s.players[1], 25)
+            self.s.report_latency(self.s.players[2], 0)
+            send.assert_called_once_with(dict(type="latency", samples={"1": 25}))
+            self.s.next_latency = 0
+            self.s.report_latency(self.s.players[1], 20)
+            send.assert_called_with(dict(type="latency", samples={"1": 20, "2": 0}))
+
     def test_training(self):
         self.join(2)
         self.settings("training", [0, 0])
@@ -143,12 +182,39 @@ class TcpTests(unittest.TestCase):
                             return obj
                     self.fail(kind)
                 try:
+                    with socket.create_connection(server.server_address, timeout=3) as probe:
+                        with probe.makefile("rwb", buffering=0) as stream:
+                            send(stream, type="status")
+                            status = receive(stream, "status")
+                            self.assertEqual(status["protocol"], lan.PROTOCOL_VERSION)
+                            self.assertEqual(status["client_build"], lan.CLIENT_BUILD)
+                            self.assertEqual(status["players"], 0)
+                            self.assertEqual(state.next_id, 1)
                     for i in range(count):
                         sock = socket.create_connection(server.server_address, timeout=3)
                         f = sock.makefile("rwb", buffering=0)
                         clients.append((sock, f))
                         send(f, type="hello", protocol=9, client_build=lan.CLIENT_BUILD, name="P%d" % i)
                         self.assertEqual(receive(f, "welcome")["player_id"], i+1)
+                    if count == 2:
+                        first, second = (pair[1] for pair in clients)
+                        send(first, type="ping", seq=1, rtt_ms=23)
+                        self.assertEqual(receive(second, "latency")["samples"], {"1": 23})
+                        send(first, type="room", action="transfer", target=2)
+                        self.assertEqual(receive(second, "roster")["owner"], 2)
+                        send(second, type="room", action="kick", target=1)
+                        self.assertEqual(len(receive(second, "roster")["players"]), 1)
+                        while first.readline():
+                            pass
+                        # Reconnect and play with the new owner.
+                        sock = socket.create_connection(server.server_address, timeout=3)
+                        f = sock.makefile("rwb", buffering=0)
+                        clients.append((sock, f))
+                        send(f, type="hello", protocol=9, client_build=lan.CLIENT_BUILD, name="back")
+                        self.assertEqual(receive(f, "welcome")["player_id"], 3)
+                        old_sock, old_stream = clients.pop(0)
+                        old_stream.close()
+                        old_sock.close()
                     for _, f in clients:
                         send(f, type="room", action="ready", ready=True)
                     first = clients[0][1]
