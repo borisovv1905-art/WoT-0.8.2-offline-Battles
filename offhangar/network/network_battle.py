@@ -1344,10 +1344,9 @@ class LANClient(object):
 			self._load_bot_orders(message)
 			self.player._offhangar_network_snapshot = message
 			_apply_snapshot(self.player, message)
-			if getattr(self, 'mode', None) == 'white_tiger':
-				from gui.mods.offhangar.lan_waiting_room import battle
-				self.tiger_reload = (message.get('tiger') or {}).get('reload', 0)
-				battle(self, message)
+			from gui.mods.offhangar.lan_waiting_room import battle
+			self.tiger_reload = (message.get('tiger') or {}).get('reload', 0)
+			battle(self, message)
 		elif kind == 'events':
 			if not _fence_local_health_round(
 					self.player, message.get('round_id')):

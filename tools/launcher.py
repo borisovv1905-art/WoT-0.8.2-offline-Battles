@@ -1,226 +1,602 @@
-"""Windows launcher for a trusted LAN. Runs separately from the Python 2 game."""
-import contextlib
-import json
-import os
+"""WoT Classic LAN desktop launcher. Game controls are exchanged via local JSON."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import shutil
-import socket
 import subprocess
 import sys
-import time
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+import zipfile
+
+try:
+    from PySide6.QtCore import Qt, QTimer, QSettings
+    from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPixmap
+    from PySide6.QtNetwork import QNetworkInterface
+    from PySide6.QtWidgets import (
+        QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+        QLineEdit, QListWidget, QScrollArea, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
+except ImportError:
+    env_python = Path(__file__).resolve().parents[1] / ".venv/Scripts/python.exe"
+    if env_python.exists() and env_python.resolve() != Path(sys.executable).resolve():
+        sys.exit(subprocess.call([str(env_python), str(Path(__file__).resolve())]))
+    raise SystemExit("Запустите LAN.bat или установите зависимости из tools/requirements.txt")
 
 import deploy
+import lan_support as lan
 
-ROOT = Path(deploy.REPO)
-MODES = {"Случайный бой": "random", "Тренировка": "training",
-         "Кооператив": "coop", "Белый тигр": "white_tiger"}
+MAP_NAMES = {
+    "01_karelia": "Карелия", "02_malinovka": "Малиновка", "03_campania": "Пагорки",
+    "04_himmelsdorf": "Химмельсдорф", "05_prohorovka": "Прохоровка",
+    "06_ensk": "Энск", "07_lakeville": "Ласвилль", "08_ruinberg": "Руинберг",
+    "10_hills": "Рудники", "11_murovanka": "Мурованка", "13_erlenberg": "Эрленберг",
+    "14_siegfried_line": "Линия Зигфрида", "15_komarin": "Комарин", "17_munchen": "Вайдпарк",
+    "18_cliff": "Утёс", "19_monastery": "Монастырь", "22_slough": "Топь",
+    "23_westfeld": "Вестфилд", "28_desert": "Песчаная река", "29_el_hallouf": "Эль-Халлуф",
+    "31_airfield": "Аэродром", "33_fjord": "Фьорды", "34_redshire": "Редшир",
+    "35_steppes": "Степи", "36_fishing_bay": "Рыбацкая бухта", "37_caucasus": "Перевал",
+    "38_mannerheim_line": "Линия Маннергейма", "39_crimea": "Южный берег",
+}
+ERRORS = {"not_ready": "Подождите готовности всех игроков", "empty_team": "Одна команда пуста",
+          "team_full": "В команде максимум 15 мест", "owner_only": "Доступно ведущему",
+          "select_T-34-85": "Не удалось выдать Т-34-85. Проверьте версию мода.",
+          "too_many_players": "Слишком много игроков для режима", "teams_locked": "Команды закреплены"}
+STYLE = """
+QWidget { color:#e5e8e7; font: 14px 'Segoe UI'; }
+QWidget#root { background:#101518; }
+QFrame#panel { background:#1a2125; border:1px solid #30393d; border-radius:10px; }
+QLabel#brand { font: 800 21px 'Segoe UI'; letter-spacing:1px; }
+QLabel#title { font:700 18px 'Segoe UI'; }
+QLabel#map { font: 800 34px 'Segoe UI'; color:white; }
+QLabel#tag { color:#ffc072; font:700 12px 'Segoe UI'; letter-spacing:1px; }
+QLabel#sub { color:#a8b6bc; font-size:13px; }
+QLabel#ok { color:#88daba; font-weight:600; }
+QPushButton,QLineEdit,QComboBox,QSpinBox { background:#283237; padding:7px 10px;
+ border:1px solid #414e54; border-radius:6px; min-height:20px; }
+QPushButton { font-weight:600; }
+QComboBox:disabled:editable {color:#e5e8e7;}
+QPushButton:hover {background:#38454b;}
+QPushButton:checked {background:#503b25; color:#ffbf76; border-color:#c58a45;}
+QLineEdit,QSpinBox,QComboBox {background:#11181b; selection-background-color:#78512c;}
+QPushButton#go:enabled { background:#ffaf58; color:#1e180e; border-color:#ffaf58; }
+QPushButton#go:hover:enabled { background:#ffc482; }
+QPushButton:disabled,QComboBox:disabled,QSpinBox:disabled {color:#829098; border-color:#313c41; background:#20292e;}
+QListWidget {background:transparent; border:0; outline:none; }
+QListWidget::item {padding:8px 1px; border-bottom:1px solid #30393d;}
+QAbstractItemView {background:#20292e; selection-background-color:#35464e;}
+QToolTip {color:#111;}
+"""
 
 
-def locate():
-    candidates = [ROOT.parent / "WoT082"]
-    if Path(deploy.TARGET_FILE).exists():
-        candidates.insert(0, Path(deploy.read_target(None)))
-    candidates.extend(Path(d + ":/Games/WoT082") for d in "DCEFG")
-    return next((str(p) for p in candidates if (p / "WorldOfTanks.exe").exists()), "")
+def label(text, style="sub"):
+    widget = QLabel(text)
+    widget.setObjectName(style)
+    widget.setTextFormat(Qt.PlainText)
+    return widget
 
 
-def install(game, host):
-    client = deploy.check_game(str(game))
-    if not host or ":" in host or any(ch.isspace() for ch in host):
-        raise ValueError("Укажите IPv4 или имя компьютера без порта")
-    backup = game / "offhangar_user" / "backups" / time.strftime("%Y%m%d-%H%M%S")
-    backup.mkdir(parents=True)
-    for folder in ("offhangar", "gui/mods/offhangar"):
-        for name in deploy.CONFIG_NAMES:
-            src = Path(client) / folder / name
-            if src.exists():
-                dest = backup / folder / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dest)
-    with (backup / "install.log").open("w", encoding="utf8") as log, contextlib.redirect_stdout(log):
-        deploy.deploy(client, False, False)
-        deploy.set_network(client, True, host, False)
-    Path(deploy.TARGET_FILE).write_text(str(game), encoding="utf8")
-    return backup
+def button(text, callback, primary=False):
+    widget = QPushButton(text)
+    widget.clicked.connect(callback)
+    widget.setCursor(Qt.PointingHandCursor)
+    if primary:
+        widget.setObjectName("go")
+    return widget
 
 
-class Launcher:
-    def __init__(self, win):
-        self.win = win
-        self.server = None
+def row(parent):
+    layout = QHBoxLayout()
+    layout.setSpacing(8)
+    parent.addLayout(layout)
+    return layout
+
+
+def panel(parent):
+    frame = QFrame()
+    frame.setObjectName("panel")
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(16, 14, 16, 14)
+    layout.setSpacing(9)
+    parent.addWidget(frame, 1)
+    return layout
+
+
+class Panorama(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(135)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 14, 20, 16)
+        layout.addStretch()
+        self.caption = label("КАРТА", "tag")
+        self.title = label("", "map")
+        layout.addWidget(self.caption)
+        layout.addWidget(self.title)
+        self.image = QPixmap()
+        self.key = None
+
+    def show_map(self, folder, name):
+        if self.key == (folder, name):
+            return
+        self.key = folder, name
+        self.title.setText(MAP_NAMES.get(name, name))
+        self.image = QPixmap()
+        try:
+            with zipfile.ZipFile(folder / "res/packages/gui.pkg") as archive:
+                self.image.loadFromData(archive.read("gui/maps/icons/map/screen/" + name + ".png"))
+        except (KeyError, OSError, zipfile.BadZipFile):
+            pass
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#344348"))
+        if not self.image.isNull():
+            scaled = self.image.scaled(self.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            painter.drawPixmap((self.width()-scaled.width())//2, (self.height()-scaled.height())//2, scaled)
+        shade = QLinearGradient(0, 0, self.width(), 0)
+        shade.setColorAt(0, QColor(10, 16, 20, 222))
+        shade.setColorAt(1, QColor(10, 16, 20, 12))
+        painter.fillRect(self.rect(), shade)
+        painter.end()
+
+
+class Launcher(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("WoT Classic LAN   /   0.8.2")
+        self.setObjectName("root")
+        self.setStyleSheet(STYLE)
+        available = self.screen().availableGeometry()
+        self.resize(min(1050, available.width()-24), min(720, available.height()-48))
+        self.settings = QSettings("WoTClassicLAN", "Launcher")
         self.room = {}
-        self.modified = 0
-        win.title("WoT Classic LAN   /   0.8.2")
-        win.resizable(False, False)
-        main = ttk.Frame(win, padding=18)
-        main.pack(fill="both")
-        self.game = tk.StringVar(value=locate())
-        self.host = tk.StringVar(value="127.0.0.1")
-        self.mode = tk.StringVar(value="Случайный бой")
-        self.map = tk.StringVar()
-        self.bots = [tk.IntVar(value=15), tk.IntVar(value=15)]
-        self.status = tk.StringVar(value="Нажмите «В бой» в ангаре и вернитесь сюда через Alt+Tab.")
-        self.info = tk.StringVar(value="Ожидаем подключение к серверу")
-        self.tip = tk.StringVar()
-        def row():
-            frame = ttk.Frame(main)
-            frame.pack(fill="x", pady=4)
-            return frame
+        self.server = None
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.job = None
+        self.dirty = False
+        viewport = QScrollArea()
+        viewport.setFrameShape(QFrame.NoFrame)
+        viewport.setStyleSheet("QScrollArea {background:#101518;}")
+        viewport.setWidgetResizable(True)
+        content = QWidget()
+        content.setObjectName("root")
+        viewport.setWidget(content)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(viewport)
+        main = QVBoxLayout(content)
+        main.setContentsMargins(22, 16, 22, 18)
+        main.setSpacing(14)
+        top = row(main)
+        top.addWidget(label("WoT  /  CLASSIC LAN", "brand"))
+        top.addWidget(label("   0.8.2", "tag"))
+        top.addStretch()
+        self.connection = label("Сервер не проверен")
+        top.addWidget(self.connection)
+        body = row(main)
+        body.setSpacing(16)
+        left = panel(body)
+        left.parentWidget().setFixedWidth(324)
+        left.addWidget(label("Подключение", "title"))
+        self.role = QComboBox()
+        self.role.addItems(["Создать комнату", "Подключиться к другу"])
+        left.addWidget(self.role)
+        self.network = QComboBox()
+        left.addWidget(self.network)
+        self.network.currentIndexChanged.connect(self.choose_address)
+        line = row(left)
+        self.address = QComboBox()
+        self.address.setEditable(True)
+        self.address.setInsertPolicy(QComboBox.NoInsert)
+        self.address.addItems(self.settings.value("history", [], type=list))
+        self.address.setMinimumWidth(135)
+        line.addWidget(self.address, 1)
+        line.addWidget(button("Копировать", self.copy_address))
+        self.serve = button("Запустить сервер", self.toggle_server)
+        left.addWidget(self.serve)
+        left.addWidget(button("Проверить TCP и версию", self.check))
+        left.addSpacing(10)
+        left.addWidget(label("Клиент игры", "title"))
+        self.game = QLineEdit(lan.locate())
+        self.game.setReadOnly(True)
+        path = row(left)
+        path.addWidget(self.game, 1)
+        self.browse_button = button("Обзор", self.browse)
+        path.addWidget(self.browse_button)
+        left.addWidget(button("Установить / обновить LAN", self.setup))
+        left.addStretch()
+        self.note = label("")
+        self.note.setWordWrap(True)
+        self.note.setMinimumHeight(62)
+        left.addWidget(self.note)
+        self.launch = button("Запустить игру", self.play, True)
+        self.launch.setMinimumHeight(32)
+        left.addWidget(self.launch)
 
-        def button(parent, label, fn):
-            w = ttk.Button(parent, text=label, command=lambda: self.run(fn))
-            w.pack(side="left", padx=3)
-            return w
+        right = QVBoxLayout()
+        right.setSpacing(9)
+        body.addLayout(right, 2)
+        self.banner = Panorama()
+        right.addWidget(self.banner)
+        self.modes = {}
+        modes = row(right)
+        for title, key in lan.MODES.items():
+            item = button(title, lambda checked=False, m=key: self.select_mode(m))
+            item.setCheckable(True)
+            self.modes[key] = item
+            modes.addWidget(item)
+        self.mode = "random"
+        options = row(right)
+        self.maps = QComboBox()
+        self.maps.setMinimumWidth(155)
+        self.maps.currentIndexChanged.connect(self.edited)
+        options.addWidget(self.maps, 1)
+        self.count_label = label("Размер команд")
+        options.addWidget(self.count_label)
+        self.counts = []
+        for i in range(2):
+            spin = QSpinBox()
+            spin.setRange(0, 15)
+            spin.setFixedWidth(65)
+            spin.setValue(15)
+            spin.valueChanged.connect(self.edited)
+            options.addWidget(spin)
+            self.counts.append(spin)
+        self.apply = button("Применить", self.configure)
+        options.addWidget(self.apply)
+        self.hint = label("")
+        self.hint.setWordWrap(True)
+        right.addWidget(self.hint)
+        teams = row(right)
+        right.setStretchFactor(teams, 1)
+        self.teams = []
+        for team in (1, 2):
+            side = panel(teams)
+            heading = label(f"Команда {team}", "title")
+            side.addWidget(heading)
+            roster = QListWidget()
+            roster.setMinimumHeight(88)
+            roster.setSelectionMode(QListWidget.NoSelection)
+            side.addWidget(roster)
+            join = button("Перейти сюда", lambda checked=False, t=team: self.command("team", team=t))
+            side.addWidget(join)
+            self.teams.append((heading, roster, join))
+        self.status = label("")
+        self.status.setWordWrap(True)
+        right.addWidget(self.status)
+        actions = row(right)
+        self.ready = button("Готов", self.toggle_ready)
+        self.start = button("Начать бой", lambda: self.command("start"), True)
+        for widget in (self.ready, self.start):
+            widget.setMinimumHeight(30)
+            actions.addWidget(widget, 1)
 
-        line = row()
-        ttk.Label(line, text="Папка игры").pack(side="left")
-        ttk.Entry(line, textvariable=self.game, width=52).pack(side="left", padx=8)
-        button(line, "Обзор", self.browse)
-        line = row()
-        ttk.Label(line, text="Сервер").pack(side="left")
-        ttk.Entry(line, textvariable=self.host, width=20).pack(side="left", padx=8)
-        button(line, "Проверить TCP", self.probe)
-        button(line, "Запустить сервер", self.serve)
-        button(line, "Установить LAN", self.setup)
-        button(line, "Игра", self.play)
-        ttk.Separator(row()).pack(fill="x")
-        ttk.Label(row(), textvariable=self.info, font=("Segoe UI", 13, "bold")).pack(anchor="w")
-        self.listing = ttk.Treeview(row(), columns=("team", "name", "tank", "ready"), show="headings", height=10)
-        for col, title, width in zip(self.listing["columns"], ("Команда", "Игрок", "Танк", "Готовность"), (85, 180, 210, 120)):
-            self.listing.heading(col, text=title)
-            self.listing.column(col, width=width)
-        self.listing.pack(fill="x")
-        line = row()
-        choose = ttk.Combobox(line, textvariable=self.mode, values=list(MODES), state="readonly")
-        choose.pack(side="left")
-        choose.bind("<<ComboboxSelected>>", self.hint)
-        self.maps = ttk.Combobox(line, textvariable=self.map, width=28, state="readonly")
-        self.maps.pack(side="left", padx=5)
-        for var in self.bots:
-            ttk.Spinbox(line, from_=0, to=15, textvariable=var, width=4).pack(side="left")
-        self.apply = button(line, "Применить", self.configure)
-        ttk.Label(row(), textvariable=self.tip).pack(anchor="w")
-        line = row()
-        button(line, "Команда 1", lambda: self.send("team", team=1))
-        button(line, "Команда 2", lambda: self.send("team", team=2))
-        button(line, "Готов", lambda: self.send("ready", ready=True))
-        button(line, "Не готов", lambda: self.send("ready", ready=False))
-        self.start = button(line, "Начать бой", lambda: self.send("start"))
-        self.hp = ttk.Progressbar(row(), maximum=15000)
-        self.hp.pack(fill="x")
-        ttk.Label(row(), textvariable=self.status, wraplength=600).pack(anchor="w")
-        self.hint()
-        self.poll()
+        self.role.currentIndexChanged.connect(self.choose_role)
+        self.address.currentTextChanged.connect(self.address_changed)
+        self.load_game()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(400)
 
-    def hint(self, event=None):
-        mode = MODES[self.mode.get()]
-        if mode == "white_tiger":
-            self.map.set("02_malinovka")
-            self.bots[0].set(0)
-            self.bots[1].set(1)
-            self.tip.set("Малиновка • Т-34-85 против Tiger (P) • 15 000 HP • 750 урона • 15 с • без захвата")
-        elif mode == "random":
-            self.tip.set("Числа задают размер команд с учётом людей. Свободные места займут боты.")
+    def folder(self):
+        return Path(self.game.text())
+
+    def host(self):
+        return self.address.currentText().strip()
+
+    def load_game(self):
+        try:
+            saved, enabled = lan.saved_host(self.folder())
+        except (ValueError, OSError) as error:
+            self.note.setText(str(error))
+            saved, enabled = "", False
+        self.network.clear()
+        self.network.addItem("На этом ПК", "127.0.0.1")
+        for adapter in QNetworkInterface.allInterfaces():
+            if not adapter.flags() & QNetworkInterface.IsUp or adapter.flags() & QNetworkInterface.IsLoopBack:
+                continue
+            for entry in adapter.addressEntries():
+                if entry.ip().toIPv4Address() and not entry.ip().isLinkLocal():
+                    name = adapter.humanReadableName()
+                    ip = entry.ip().toString()
+                    self.network.addItem(f"{name}  ·  {ip}", ip)
+        self.network.addItem("Обновить список сетей", None)
+        index = self.network.findData(saved)
+        if index < 0:
+            index = self.network.findText("Tailscale", Qt.MatchStartsWith)
+        self.network.setCurrentIndex(max(index, 0))
+        self.role.setCurrentIndex(int(bool(saved and self.network.findData(saved) < 0)))
+        self.choose_role()
+        if saved:
+            self.address.setCurrentText(saved)
+        self.note.setText("Адрес загружен из настроек игры." if enabled else "Выберите папку игры и установите LAN.")
+        self.connection.setText("Сервер не проверен")
+        self.room = {}
+        self.render({})
+
+    def choose_address(self):
+        if self.network.currentIndex() < 0:
+            return
+        if self.network.currentData() is None:
+            self.load_game()
+        elif self.role.currentIndex() == 0:
+            self.address.setCurrentText(self.network.currentData())
+
+    def choose_role(self):
+        owner = self.role.currentIndex() == 0
+        self.network.setVisible(owner)
+        self.serve.setVisible(owner or self.server is not None)
+        self.address.lineEdit().setReadOnly(owner)
+        self.address.setEnabled(not owner)
+        if owner:
+            self.choose_address()
         else:
-            self.tip.set("Количество ботов в командах 1 и 2. В кооперативе все игроки в команде 1.")
-            if event and mode == "coop":
-                self.bots[0].set(0)
-                self.bots[1].set(10)
+            self.address.setCurrentText(self.settings.value("guest", ""))
+            self.address.lineEdit().setPlaceholderText("IP друга")
+
+    def address_changed(self):
+        self.connection.setText("Сервер не проверен")
+
+    def copy_address(self):
+        QApplication.clipboard().setText(self.host())
+        self.note.setText("Адрес скопирован.")
 
     def browse(self):
-        path = filedialog.askdirectory()
+        path = QFileDialog.getExistingDirectory(self, "Папка с WorldOfTanks.exe", self.game.text())
         if path:
-            self.game.set(path)
+            self.game.setText(path)
+            self.load_game()
 
-    def run(self, fn):
+    def background(self, task, callback, message):
+        if self.job:
+            self.note.setText("Дождитесь окончания текущей операции.")
+            return
+        self.note.setText(message)
+        self.browse_button.setEnabled(False)
+        self.job = self.pool.submit(task), callback
+
+    def check(self, play=False):
+        host = self.host()
+        folder = self.folder()
+
+        def connected(result):
+            if self.host() != host or self.folder() != folder:
+                self.note.setText("Адрес изменился. Повторите проверку.")
+                return
+            latency, status = result
+            self.connection.setText(f"●   Сервер доступен    ·    TCP {latency} мс    ·    Протокол {status['protocol']}")
+            history = self.settings.value("history", [], type=list)
+            self.settings.setValue("history", [host] + [x for x in history if x != host][:5])
+            if self.role.currentIndex() == 1:
+                self.settings.setValue("guest", host)
+            if status["phase"] == "battle":
+                self.note.setText("Бой уже идёт. Дождитесь возврата игроков в ангар.")
+                return
+            self.note.setText(f"Версия совпадает. Игроков на сервере: {status['players']}.")
+            if play:
+                self.prepare_game(folder, host)
+
+        self.background(lambda: lan.probe(host), connected, "Проверяю подключение и версию…")
+
+    def toggle_server(self):
+        if self.server:
+            if QMessageBox.question(self, "Завершить сервер?", "Все игроки отключатся. Остановить сервер?") == QMessageBox.Yes:
+                self.server.terminate()
+                self.server.wait(timeout=3)
+                self.stopped = True
+            return
+        if self.job:
+            return
+        host = self.network.currentData()
         try:
-            fn()
-        except (Exception, SystemExit) as error:
-            messagebox.showerror("WoT Classic LAN", str(error))
+            self.address.setCurrentText(host)
+            self.server = lan.start_server(host)
+            self.stopped = False
+            self.browse_button.setEnabled(False)
+        except (ValueError, OSError) as error:
+            self.note.setText(str(error))
+            return
+        self.serve.setText("Остановить сервер")
+        self.network.setEnabled(False)
+        self.role.setEnabled(False)
+        self.note.setText("Запускаю сервер…")
+        QTimer.singleShot(1200, lambda: self.check() if self.server else None)
 
-    def probe(self):
-        with socket.create_connection((self.host.get().strip(), 28782), timeout=2):
-            self.status.set("TCP 28782 доступен. Версию протокола проверит игровой клиент.")
+    def setup(self, play=False):
+        folder, host = self.folder(), self.host()
+        if not self.game.text() or not host:
+            self.note.setText("Выберите папку и адрес сервера.")
+            return
+        if QMessageBox.question(self, "Установка LAN", f"Закройте игру. Обновить мод в {folder} и записать адрес {host}?") != QMessageBox.Yes:
+            return
 
-    def serve(self):
-        if self.server and self.server.poll() is None:
-            raise ValueError("Сервер уже работает")
-        self.server = subprocess.Popen([sys.executable, "lan_battle_server.py"], cwd=ROOT / "server",
-                                       creationflags=subprocess.CREATE_NEW_CONSOLE)
-        self.status.set("Сервер в отдельной консоли. Для остановки нажмите Ctrl+C в ней.")
+        def installed(backup):
+            self.note.setText(f"Установлено. Настройки сохранены в backups/{backup.name}.")
+            if play and folder == self.folder() and host == self.host():
+                self.launch_game(folder)
 
-    def setup(self):
-        if messagebox.askokcancel("Установка", "Закройте игру. Обновить мод и сохранить копию настроек?"):
-            backup = install(Path(self.game.get()), self.host.get().strip())
-            self.status.set("Мод обновлён. Резервная копия настроек в " + str(backup))
+        self.background(lambda: lan.install(folder, host), installed, "Сохраняю настройки и обновляю мод…")
 
     def play(self):
-        folder = Path(self.game.get())
-        deploy.check_game(str(folder))
-        subprocess.Popen([str(folder / "WorldOfTanks.exe")], cwd=folder)
-        self.status.set("Нажмите «В бой» в ангаре и вернитесь сюда через Alt+Tab.")
+        self.check(play=True)
 
-    def send(self, action, **options):
-        if self.room.get("phase") != "waiting":
-            raise ValueError("Сначала войдите в очередь из ангара")
-        path = Path(self.game.get()) / "offhangar_user/lan-command.json"
-        if path.exists():
-            raise ValueError("Предыдущая команда ещё не прочитана игрой")
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(options, action=action, session=self.room["session"])), encoding="ascii")
-        os.replace(tmp, path)
+    def prepare_game(self, folder, host):
+        client = Path(deploy.check_game(str(folder)))
+        saved, enabled = lan.saved_host(folder)
+        required = [lan.CLIENT, lan.CLIENT.with_name("lan_waiting_room.py")]
+        if not enabled or saved != host or any(
+                not deploy.same_content(str(src), str(client / "gui/mods/offhangar/network" / src.name))
+                for src in required):
+            self.setup(play=True)
+        else:
+            self.launch_game(folder)
+
+    def launch_game(self, folder):
+        subprocess.Popen([str(folder / "WorldOfTanks.exe")], cwd=folder)
+        self.note.setText("В ангаре нажмите «В бой!» и вернитесь сюда через Alt+Tab.")
+
+    def command(self, action, **options):
+        try:
+            lan.send_command(self.folder(), self.room.get("session"), action, **options)
+            self.status.setText("Команда отправлена в игру…")
+            return True
+        except (ValueError, OSError) as error:
+            self.status.setText(str(error))
+            return False
 
     def configure(self):
-        self.send("settings", mode=MODES[self.mode.get()], map=self.map.get(),
-                  bots=[var.get() for var in self.bots])
+        if self.command("settings", mode=self.mode, map=self.maps.currentData(),
+                        bots=[spin.value() for spin in self.counts]):
+            self.dirty = False
+            self.controls()
 
-    def poll(self):
-        self.win.after(350, self.poll)
-        path = Path(self.game.get()) / "offhangar_user/lan-state.json"
-        try:
-            stamp = path.stat().st_mtime_ns
-            if stamp == self.modified:
-                return
-            room = json.loads(path.read_bytes())
-        except (OSError, ValueError):
-            return
-        self.modified = stamp
-        self.room = room
-        waiting = room.get("phase") == "waiting"
-        owner = waiting and room.get("owner") == room.get("me")
-        for widget in (self.apply, self.start):
-            widget.configure(state="normal" if owner else "disabled")
-        self.listing.delete(*self.listing.get_children())
-        players = room.get("players", [])
-        for p in players:
-            name = ("★ " if room.get("owner") == p["id"] else "") + p["name"]
-            state = ("Готов" if p["ready"] else "Ожидает") if waiting else str(p["health"]) + " HP"
-            self.listing.insert("", "end", values=(p["team"], name, p["vehicle"], state))
-        self.hp["value"] = 0
+    def toggle_ready(self):
+        self.command("ready", ready=not self.me.get("ready", False))
+
+    def select_mode(self, mode):
+        self.mode = mode
+        defaults = {"random": (15, 15), "training": (0, 0), "coop": (0, 10), "white_tiger": (0, 1)}
+        for spin, value in zip(self.counts, defaults[mode]):
+            spin.setValue(value)
+        if mode == "white_tiger":
+            self.maps.setCurrentIndex(self.maps.findData("02_malinovka"))
+        self.edited()
+
+    def edited(self):
+        self.dirty = True
+        self.controls()
+
+    def controls(self):
+        waiting = self.room.get("phase") == "waiting"
+        owner = waiting and self.room.get("me") == self.room.get("owner")
+        tiger = self.mode == "white_tiger"
+        for mode, widget in self.modes.items():
+            widget.setEnabled(owner)
+            widget.setChecked(mode == self.mode)
+        self.maps.setEnabled(owner and not tiger)
+        for spin in self.counts:
+            spin.setEnabled(owner and not tiger)
+        self.count_label.setText("Размер команд" if self.mode == "random" else "Боты  1 / 2")
+        self.banner.show_map(self.folder(), self.maps.currentData() or "04_himmelsdorf")
+        self.apply.setEnabled(owner and self.dirty)
+        self.ready.setEnabled(waiting and not self.dirty)
+        in_game = waiting or self.room.get("phase") == "battle"
+        self.launch.setEnabled(not in_game)
+        self.launch.setText("Игра запущена" if in_game else "Запустить игру")
+        self.start.setEnabled(owner and not self.dirty and all(p["ready"] for p in self.room["players"]))
+        self.hint.setText({
+            "random": "Свободные места в обеих командах займут боты.",
+            "training": "Выберите команды и число ботов. Для дуэли оставьте оба значения на нуле.",
+            "coop": "Все игроки в первой команде. Добавьте противников во вторую.",
+            "white_tiger": "Т-34-85 против Tiger (P)   •   15 000 HP   •   750 урона   •   15 с перезарядки",
+        }[self.mode])
+        if self.dirty:
+            self.status.setText("Примените настройки. Всем игрокам нужно будет подтвердить готовность.")
+
+    def render(self, data):
+        previous = self.room
+        self.room = data
+        waiting = data.get("phase") == "waiting"
+        players = data.get("players", [])
+        self.me = next((p for p in players if p["id"] == data.get("me")), {})
+        self.ready.setText("Снять готовность" if self.me.get("ready") else "Готов")
+        if not waiting or previous.get("session") != data.get("session") or not self.dirty:
+            self.mode = data.get("mode", "random")
+            self.maps.blockSignals(True)
+            self.maps.clear()
+            for key in data.get("map_pool", ["04_himmelsdorf"]):
+                self.maps.addItem(MAP_NAMES.get(key, key), key)
+            if data.get("map") and self.maps.findData(data["map"]) < 0:
+                self.maps.addItem(MAP_NAMES.get(data["map"], data["map"]), data["map"])
+            self.maps.setCurrentIndex(max(0, self.maps.findData(data.get("map"))))
+            self.maps.blockSignals(False)
+            for spin, value in zip(self.counts, data.get("bots", [15, 15])):
+                spin.blockSignals(True)
+                spin.setValue(value)
+                spin.blockSignals(False)
+            self.dirty = False
+        for team, (title, roster, join) in enumerate(self.teams, 1):
+            members = [p for p in players if p["team"] == team]
+            title.setText(f"Команда {team}   ·   {len(members)}")
+            roster.clear()
+            for p in members:
+                name = ("★ " if p["id"] == data.get("owner") else "") + p["name"]
+                tank = p["vehicle"].split(":")[-1]
+                state = "Готов" if p.get("ready") else "Ждёт"
+                if not waiting:
+                    state = f"{p['health']} HP"
+                roster.addItem(f"{name}    ·    {tank}    ·    {state}")
+                item = roster.item(roster.count()-1)
+                item.setToolTip(item.text())
+                if p.get("ready"):
+                    item.setForeground(QColor("#89d9b5"))
+            if not members:
+                roster.addItem("Нет игроков")
+            join.setText("Ваша команда" if self.me.get("team") == team else "Перейти сюда")
+            join.setEnabled(waiting and self.me.get("team") != team and data["mode"] not in ("coop", "white_tiger"))
+        self.banner.caption.setText("КОМНАТА   /   ВЫ ВЕДУЩИЙ" if waiting and data["owner"] == data["me"]
+                                    else "КОМНАТА" if waiting else "ОБЗОР КАРТ")
+        self.status.setText("После запуска игры нажмите «В бой!» в ангаре и вернитесь через Alt+Tab.")
         if waiting:
-            self.info.set("Комната  •  %d игроков  •  %s" % (len(players), "Вы ведущий" if owner else "Вы участник"))
-            self.maps["values"] = room["map_pool"]
-            self.map.set(room["map"])
-            self.mode.set(next(k for k, v in MODES.items() if v == room["mode"]))
-            for var, value in zip(self.bots, room["bots"]):
-                var.set(value)
-            self.hint()
-            self.status.set(room.get("status") or "После изменения состава и настроек всем нужно подтвердить готовность.")
-        elif room.get("tiger"):
-            tiger = room["tiger"]
-            self.hp["value"] = tiger["hp"]
-            self.info.set("Белый тигр   %s / 15 000 HP" % tiger["hp"])
-            self.status.set("Ваш урон: %s    Живых союзников: %d    %s" % (
-                tiger["damage"].get(str(room["me"]), 0), sum(p["alive"] for p in players),
-                "Победила команда %s" % room["result"]["winner"] if room.get("result") else ""))
-        else:
-            self.info.set("Комната закрыта")
-            self.status.set("Для следующего матча вернитесь в ангар и нажмите «В бой».")
+            if all(p["ready"] for p in players):
+                self.status.setText("Все готовы. Ведущий может начать бой.")
+            else:
+                self.status.setText("Подтвердите готовность перед стартом." if not self.me.get("ready") else "Ждём остальных игроков.")
+        if waiting:
+            self.note.setText("Вы в комнате. Звезда отмечает ведущего.")
+        elif previous.get("phase") == "waiting":
+            self.note.setText("Комната ожидания закрыта.")
+        if data.get("phase") == "battle":
+            self.status.setText("Бой идёт")
+            if data.get("tiger"):
+                tiger = data["tiger"]
+                damage = tiger["damage"].get(str(data["me"]), 0)
+                self.status.setText(f"Белый тигр   {tiger['hp']} / 15 000 HP     •     Ваш урон {damage}")
+            if data.get("result"):
+                self.status.setText(self.status.text() + f"    •    Победила команда {data['result']['winner']}")
+        if data.get("phase") == "battle":
+            self.banner.caption.setText("БОЙ")
+        self.controls()
+        if data.get("status"):
+            code = data["status"].split(": ")[-1]
+            self.status.setText(ERRORS.get(code, data["status"]))
+
+    def tick(self):
+        if self.job and self.job[0].done():
+            task, callback = self.job
+            self.job = None
+            self.browse_button.setEnabled(self.server is None)
+            try:
+                callback(task.result())
+            except (Exception, SystemExit) as error:
+                self.connection.setText("Проверьте настройки")
+                self.note.setText(str(error))
+        if self.server and self.server.poll() is not None:
+            self.browse_button.setEnabled(self.job is None)
+            self.server = None
+            self.network.setEnabled(True)
+            self.role.setEnabled(True)
+            self.serve.setText("Запустить сервер")
+            self.connection.setText("Сервер остановлен")
+            self.note.setText("Сервер остановлен." if self.stopped else "Ошибка запуска. Проверьте, свободен ли порт 28782. См. server/launcher.log")
+        data = lan.read_room(self.folder())
+        data.pop("timestamp", None)
+        if data != self.room:
+            self.render(data)
+
+    def closeEvent(self, event):
+        if self.job:
+            self.note.setText("Дождитесь завершения текущей операции.")
+            event.ignore()
+            return
+        if self.server:
+            self.toggle_server()
+            if self.server.poll() is None:
+                event.ignore()
+                return
+        self.pool.shutdown(wait=False)
+        event.accept()
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    Launcher(root)
-    root.mainloop()
+    app = QApplication(sys.argv)
+    window = Launcher()
+    window.show()
+    sys.exit(app.exec())

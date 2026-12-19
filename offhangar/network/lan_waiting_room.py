@@ -145,13 +145,13 @@ def close():
 def battle(client, message):
 	global _last
 	now = time.time()
-	if now - _last < 0.5:
+	if now - _last < 0.5 and not message.get('battle_result'):
 		return
 	_last = now
 	tiger = message.get('tiger')
 	if tiger and getattr(getattr(client.player, 'arena', None), 'period', 0) in (2, 3):
 		_show_hud(tiger['hp'], tiger['damage'].get(str(client.player_id), 0),
 			sum(1 for p in message['players'] if p['alive']))
-	_write(dict(phase='battle', mode=client.mode, me=client.player_id,
+	_write(dict(phase='battle', mode=client.mode, me=client.player_id, map=client.map_name,
 		players=message.get('players', []), tiger=message.get('tiger'),
 		result=message.get('battle_result')))
