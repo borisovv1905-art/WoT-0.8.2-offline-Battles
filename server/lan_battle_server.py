@@ -23,6 +23,7 @@ import os
 import random
 import socket
 import socketserver
+import uuid
 import subprocess
 import sys
 import threading
@@ -36,7 +37,7 @@ from server_bot_navigation import BotPathResolver
 
 
 PROTOCOL_VERSION = 9
-CLIENT_BUILD = "1.8.60-lan-room-2"
+CLIENT_BUILD = "1.8.60-lan-stats-1"
 TICK_HZ = 30.0
 SERVER_PERF_LOG_SECONDS = 5.0
 PREBATTLE_COUNTDOWN_SECONDS = 30.0
@@ -355,6 +356,10 @@ class Player:
     fire_seq: int = 0
     shell_index: int = 0
     reported_hits: set = field(default_factory=set, repr=False)
+    damage_players: int = 0
+    damage_bots: int = 0
+    kills_players: int = 0
+    kills_bots: int = 0
     health: int = 1000
     max_health: int = 1000
     alive: bool = True
@@ -1575,8 +1580,10 @@ class BattleState:
             if self.mode == "white_tiger":
                 self.tiger_damage[player_id] = self.tiger_damage.get(player_id, 0) + applied
             state["health"] -= applied
+            attacker.damage_bots += applied
             state["alive"] = state["health"] > 0
             if not state["alive"]:
+                attacker.kills_bots += 1
                 state["killer_kind"] = "human"
                 state["killer_id"] = player_id
                 state["killer_bot_id"] = 0
@@ -1762,6 +1769,17 @@ class BattleState:
                 "reason": _safe_name(message.get("reason"), "battle finished"),
                 "base_team": base_team,
             }
+            # One reliable personal record before any result event or snapshot.
+            # Numeric round IDs restart when the host restarts the server.
+            match_id = uuid.uuid4().hex
+            for p in self.players.values():
+                p.send(dict(type="match_stats", match_id=match_id, round_id=self.round_id,
+                            player_id=p.player_id, team=p.team, winner=winner,
+                            mode=self.mode, map=self.map_name, vehicle=p.vehicle,
+                            damage_players=p.damage_players, damage_bots=p.damage_bots,
+                            kills_players=p.kills_players, kills_bots=p.kills_bots,
+                            shots=p.fire_seq, hits=len({hit[-2] for hit in p.reported_hits}),
+                            survived=p.alive))
             self.pending_events.append(dict(self.battle_result, kind="battle_result"))
             return True
 
@@ -1875,7 +1893,9 @@ class BattleState:
             damage = max(0, min(int(_finite_float(message.get("damage"), 0)), 5000))
             applied_damage = min(damage, target.health)
             target.health -= applied_damage
+            attacker.damage_players += applied_damage
             if target.health == 0:
+                attacker.kills_players += 1
                 target.alive = False
                 target.killer_kind = "human"
                 target.killer_id = attacker.player_id
