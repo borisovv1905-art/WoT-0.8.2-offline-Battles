@@ -26,14 +26,14 @@ def check(status):
     return status[1] if len(status) > 1 else None
 
 
-class Arena:
-    def __init__(self, root):
+class CudaKernel:
+    def __init__(self, source, entry):
         check(cu.cuInit(0))
         device = check(cu.cuDeviceGet(0))
         print(check(cu.cuDeviceGetName(128, device)).split(b'\0')[0].decode(), flush=True)
         self.ctx = check(cu.cuCtxCreate(0, device))
-        src = (HERE / 'arena.cu').read_text(encoding='utf-8-sig').encode()
-        program = check(nvrtc.nvrtcCreateProgram(src, b'arena.cu', 0, [], []))
+        src = (HERE / source).read_text(encoding='utf-8-sig').encode()
+        program = check(nvrtc.nvrtcCreateProgram(src, source.encode(), 0, [], []))
         opts = [b'--gpu-architecture=compute_86', b'--use_fast_math']
         status = nvrtc.nvrtcCompileProgram(program, len(opts), opts)
         if status[0].value:
@@ -44,7 +44,36 @@ class Arena:
         check(nvrtc.nvrtcGetPTX(program, ptx))
         check(nvrtc.nvrtcDestroyProgram(program))
         self.module = check(cu.cuModuleLoadData(np.frombuffer(ptx, dtype='u1').ctypes.data))
-        self.kernel = check(cu.cuModuleGetFunction(self.module, b'duel'))
+        self.kernel = check(cu.cuModuleGetFunction(self.module, entry.encode()))
+
+    def run(self, arrays, params, threads):
+        out = arrays[-1]
+        if threads <= 0 or any(not a.flags.c_contiguous for a in arrays):
+            raise ValueError("Invalid kernel input")
+        buffers = []
+        try:
+            for a in arrays:
+                ptr = check(cu.cuMemAlloc(a.nbytes))
+                buffers.append(ptr)
+                if a is not out:
+                    check(cu.cuMemcpyHtoD(ptr, a.ctypes.data, a.nbytes))
+            args = [ctypes.c_uint64(int(p)) for p in buffers]
+            args += [ctypes.c_uint32(n) for n in params]
+            pointers = np.array([ctypes.addressof(a) for a in args], dtype=np.uintp)
+            check(cu.cuLaunchKernel(self.kernel, (threads+127)//128, 1, 1,
+                                    128, 1, 1, 0, 0, pointers.ctypes.data, 0))
+            check(cu.cuMemcpyDtoH(out.ctypes.data, buffers[-1], out.nbytes))
+            if not np.isfinite(out).all():
+                raise ValueError("Nonfinite simulation output")
+            return out
+        finally:
+            for ptr in buffers:
+                check(cu.cuMemFree(ptr))
+
+
+class Arena(CudaKernel):
+    def __init__(self, root):
+        super().__init__('arena.cu', 'duel')
         self.set_tanks(profiles(root))
 
     def set_tanks(self, rows):
@@ -63,25 +92,7 @@ class Arena:
         stride = 14 if details else 8
         out = np.empty((count, batch, stride), dtype='f4')
         arrays = (self.tanks, ws, np.array(modes, dtype='i4'), out)
-        buffers = []
-        try:
-            for a in arrays:
-                ptr = check(cu.cuMemAlloc(a.nbytes))
-                buffers.append(ptr)
-                if a is not out:
-                    check(cu.cuMemcpyHtoD(ptr, a.ctypes.data, a.nbytes))
-            args = [ctypes.c_uint64(int(p)) for p in buffers]
-            args += [ctypes.c_uint32(n) for n in (batch, count, seed, len(rivals), len(self.tanks), stride)]
-            pointers = np.array([ctypes.addressof(a) for a in args], dtype=np.uintp)
-            check(cu.cuLaunchKernel(self.kernel, (count*batch+127)//128, 1, 1,
-                                    128, 1, 1, 0, 0, pointers.ctypes.data, 0))
-            check(cu.cuMemcpyDtoH(out.ctypes.data, buffers[-1], out.nbytes))
-            if not np.isfinite(out).all():
-                raise ValueError("Nonfinite simulation output")
-            return out
-        finally:
-            for ptr in buffers:
-                check(cu.cuMemFree(ptr))
+        return self.run(arrays, (batch, count, seed, len(rivals), len(self.tanks), stride), count*batch)
 
 
 def train(arena, generations):
