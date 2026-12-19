@@ -202,11 +202,15 @@ class BotPlanner(object):
         self._artillery_states = {}
         self._base_defense = {1: {}, 2: {}}
 
-    def configure_team(self, manifest, navigation):
+    def configure_team(self, manifest, navigation, size):
         """Translate the learned opening into the server's shared coordinates."""
-        path = os.path.join(os.path.dirname(__file__), "..", "rl", "team.json")
+        filename = {3: "team.json", 15: "team15.json"}[size]
+        path = os.path.join(os.path.dirname(__file__), "..", "rl", filename)
         with open(path, encoding="utf8") as source:
-            weights = json.load(source)["weights"]
+            model = json.load(source)
+        if model.get("team_size", 3) != size:
+            raise ValueError("Wrong team size")
+        weights = model["weights"]
         if len(weights) != 24 or not all(math.isfinite(x) for x in weights):
             raise ValueError("Invalid team policy")
         roles = {"heavyTank": 0, "mediumTank": 1, "lightTank": 2}

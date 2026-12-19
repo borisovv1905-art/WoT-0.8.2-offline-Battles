@@ -8,6 +8,7 @@ set "WOT_TEAM_TEST="
 set "MAP_OPTS="
 if /i "%~1"=="--team" (
   set "WOT_TEAM_TEST=1"
+  if "%~2"=="15" set "WOT_TEAM_TEST=15"
   set "MAP_OPTS=--map 04_himmelsdorf"
 )
 set "PY=%CD%\.venv\Scripts\python.exe"

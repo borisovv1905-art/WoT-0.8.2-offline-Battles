@@ -27,14 +27,14 @@ def check(status):
 
 
 class CudaKernel:
-    def __init__(self, source, entry):
+    def __init__(self, source, entry, options=()):
         check(cu.cuInit(0))
         device = check(cu.cuDeviceGet(0))
         print(check(cu.cuDeviceGetName(128, device)).split(b'\0')[0].decode(), flush=True)
         self.ctx = check(cu.cuCtxCreate(0, device))
         src = (HERE / source).read_text(encoding='utf-8-sig').encode()
         program = check(nvrtc.nvrtcCreateProgram(src, source.encode(), 0, [], []))
-        opts = [b'--gpu-architecture=compute_86', b'--use_fast_math']
+        opts = [b'--gpu-architecture=compute_86', b'--use_fast_math', *options]
         status = nvrtc.nvrtcCompileProgram(program, len(opts), opts)
         if status[0].value:
             log = bytes(check(nvrtc.nvrtcGetProgramLogSize(program)))

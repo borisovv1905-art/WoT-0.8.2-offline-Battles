@@ -41,5 +41,21 @@ class TeamTests(unittest.TestCase):
             self.sim.play([RUSH], 32, 321, fixed=3)
 
 
+class LargeTeamTests(unittest.TestCase):
+    def test_large_team(self):
+        sim = Team(ROOT, 15)
+        self.addCleanup(check_context, sim.ctx)
+        args = ([RUSH, RUSH], 512, 8001, [RUSH])
+        a = sim.play(*args, capture=0)
+        np.testing.assert_array_equal(a[0], a[1])
+        np.testing.assert_array_equal(a, sim.play(*args, capture=0))
+        self.assertTrue(np.isfinite(a).all())
+        self.assertFalse(a[:, :, 5].any())
+        self.assertLessEqual(a[:, :, 4].max(), 15)
+        self.assertGreater(a[:, :, 4].mean(), 10)
+        self.assertTrue((a[:, :, 7] <= 1.00001).all())
+        self.assertTrue((a[:, :, 1]+a[:, :, 2] <= 1).all())
+
+
 def check_context(ctx):
     check(cu.cuCtxDestroy(ctx))

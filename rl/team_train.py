@@ -56,10 +56,13 @@ def roads():
 
 
 class Team(CudaKernel):
-    def __init__(self, root):
+    def __init__(self, root, size=3):
+        if size not in (3, 15):
+            raise ValueError('Expected 3 or 15 tanks per side')
+        self.size = size
         self.stats = {name: t for name, _, t in fleet(root)}
         self.lengths, self.los = roads()
-        super().__init__('team.cu', 'team')
+        super().__init__('team.cu', 'team', [f'-DTEAM_SIZE={size}'.encode()])
 
     def play(self, population, batch, seed, pool=(), fixed=4, test=False, modes=None, capture=2):
         names = TEST if test else TRAIN
@@ -78,6 +81,7 @@ class Team(CudaKernel):
                         (n, batch, seed, len(pool), fixed, capture), batch*n)
 
 
+LARGE = HERE / 'team15.json'
 CONTINUED = HERE / 'team_continued.json'
 
 
@@ -95,11 +99,13 @@ def train(sim, generations, resume=False, seed=20261220):
         std.fill(.35)
         rng = np.random.default_rng(seed)
         rivals.append(mean.copy())
+    if sim.size == 15:
+        rivals.append(json.loads(MODEL.read_text())['weights'])
     snapshots = []
     best = -np.inf
     for g in range(1, generations+1):
         pop = rng.normal(mean, std, (64, 24))
-        scores = sim.play(pop, 1024, int(rng.integers(1, 2**31)), [*rivals, *snapshots])
+        scores = sim.play(pop, 256 if sim.size == 15 else 1024, int(rng.integers(1, 2**31)), [*rivals, *snapshots])
         elite = pop[scores[:, :, 0].mean(axis=1).argsort()[-10:]]
         mean = .25*mean+.75*elite.mean(axis=0)
         std = np.maximum(.09, .4*std+.6*elite.std(axis=0))
@@ -112,7 +118,9 @@ def train(sim, generations, resume=False, seed=20261220):
             print(g, 'validation', val[:5], flush=True)
     if resume:
         champion.update(seed=seed, parent_generation=parent['generation'], parent_steps=parent['steps'])
-    (continuation(seed) if resume else MODEL).write_text(json.dumps(champion)+'\n', encoding='ascii')
+    output = LARGE if sim.size == 15 else (continuation(seed) if resume else MODEL)
+    champion.update(team_size=sim.size)
+    output.write_text(json.dumps(champion)+'\n', encoding='ascii')
 
 
 def compare(sim, run_seed=20261220):
@@ -152,17 +160,28 @@ def outcomes(matches):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--size', type=int, choices=(3, 15), default=3)
     parser.add_argument('--train', type=int, default=0)
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--resume', action='store_true',
                         help='Start from team.json weights and save separately')
     parser.add_argument('--resume-seed', type=int, default=20261220)
     args = parser.parse_args()
-    sim = Team(args.root)
+    if args.size == 15 and args.resume:
+        parser.error('--resume is only for 3v3')
+    sim = Team(args.root, args.size)
     try:
         if args.train > 0:
             train(sim, args.train, args.resume, args.resume_seed)
-        if args.resume:
+        if args.size == 15:
+            parent, new = [json.loads(p.read_text())['weights'] for p in (MODEL, LARGE)]
+            matches = np.concatenate([sim.play([parent, new], 4096, 851923+i, [RUSH],
+                                      fixed=i, test=True) for i in range(4)], axis=1)
+            for label, rows in zip(('3v3', '15v15'), matches):
+                print(label, outcomes(rows), rows.mean(axis=0, dtype=float).round(4),
+                      'silent', int((rows[:, 4]==0).sum()))
+            print('15 vs 3', outcomes(sim.play([new], 16384, 922713, [parent], fixed=3, test=True)[0]))
+        elif args.resume:
             compare(sim, args.resume_seed)
         else:
             evaluate(sim)
