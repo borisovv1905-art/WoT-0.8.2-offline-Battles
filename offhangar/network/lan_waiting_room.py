@@ -104,6 +104,8 @@ def open(player):
 			return
 		if not client.running or client.phase != 'waiting':
 			close()
+			if not client.running and client.phase == 'waiting' and getattr(player, 'isInRandomQueue', False):
+				player.dequeueRandom()
 			return
 		if time.time() - last_update[0] >= 2.0:
 			update()
@@ -117,7 +119,7 @@ def open(player):
 					_status = ''
 					if cmd.get('action') == 'start':
 						client.request_start()
-					elif cmd.get('action') in ('settings', 'ready', 'team'):
+					elif cmd.get('action') in ('settings', 'ready', 'team', 'transfer', 'move', 'kick'):
 						cmd['type'] = 'room'
 						client._send(cmd)
 			except (IOError, OSError, ValueError, AttributeError, TypeError):
@@ -130,7 +132,8 @@ def open(player):
 def update(player=None):
 	if _active is not None:
 		data = dict(getattr(_active, 'room', {}))
-		data.update(me=_active.player_id, status=_status, host=_active.host)
+		data.update(me=_active.player_id, status=_status, host=_active.host,
+			latency=getattr(_active, 'room_latency', {}))
 		_write(data)
 
 
@@ -140,6 +143,49 @@ def close():
 	if _active is not None:
 		_write(dict(phase='closed'))
 	_active = None
+
+
+def watch_hangar():
+	# Poll on the game thread, without retaining the old avatar or arena.
+	global _session
+	import BigWorld
+	_session = session = str(time.time())
+	started = time.time()
+	seen = [False]
+
+	def poll():
+		if _session != session or _active is not None:
+			return
+		try:
+			from gui import WindowsManager
+			from gui.mods.offhangar import offline_battle as flow
+			manager = WindowsManager.g_windowsManager
+			player = BigWorld.player()
+			in_hangar = (getattr(getattr(manager, 'window', None), 'currentInterface', None) == 'hangar'
+				and getattr(manager, 'battleWindow', None) is None
+				and getattr(player, 'isOffline', False) and flow._network_mode_enabled()
+				and not getattr(player, '_offhangar_queue_pending', False)
+				and not getattr(player, '_offhangar_network_client', None))
+			if in_hangar:
+				seen[0] = True
+				_write(dict(phase='hangar'))
+				if os.path.isfile(_request):
+					with io.open(_request, 'rb') as stream:
+						cmd = json.loads(stream.read())
+					os.remove(_request)
+					if (cmd.get('session') == session and cmd.get('action') == 'rejoin'
+						and abs(time.time() - float(cmd.get('at', 0))) < 5):
+						if flow.start_offline_random_from_hangar(player, 0):
+							_write(dict(phase='joining'))
+							return
+			elif seen[0]:
+				_write(dict(phase='closed'))
+				seen[0] = False
+		except (IOError, OSError, ValueError, AttributeError, TypeError, ImportError):
+			pass
+		if time.time() - started < 1800:
+			BigWorld.callback(1.0, poll)
+	BigWorld.callback(2.0, poll)
 
 
 def battle(client, message):

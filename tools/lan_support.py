@@ -141,7 +141,8 @@ def read_room(game):
 
 def send_command(game, session, action, **options):
     current = read_room(game)
-    if current.get("phase") != "waiting" or current.get("session") != session:
+    phase = "hangar" if action == "rejoin" else "waiting"
+    if not session or current.get("phase") != phase or current.get("session") != session:
         raise ValueError("Комната недоступна. Войдите в очередь из ангара.")
     path = game / "offhangar_user/lan-command.json"
     if path.exists():
@@ -149,5 +150,5 @@ def send_command(game, session, action, **options):
         if previous.get("session") == session:
             raise ValueError("Подождите, игра обрабатывает предыдущую команду.")
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(dict(options, action=action, session=session)), encoding="ascii")
+    tmp.write_text(json.dumps(dict(options, action=action, session=session, at=time.time())), encoding="ascii")
     os.replace(tmp, path)

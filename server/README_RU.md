@@ -6,7 +6,7 @@
 
 ## Что изменено относительно оригинала
 
-- `CLIENT_BUILD` в `lan_battle_server.py`: `1.8.59` заменено на `1.8.60-native-experimental-20260815`.
+- `CLIENT_BUILD` в `lan_battle_server.py`: `1.8.59` заменено на `1.8.60-lan-room-2`.
   Сервер пускает только клиентов с точно такой же сборкой, а мод fr3asikx называет себя 1.8.60.
 - `server_bot_ai.py` и `server_bot_navigation.py` берут `bot_ai_cover.py`, `bot_ai_navigation.py`
   и навигационные графы из папки `offhangar/` этого репозитория. У fr3asikx графы и стартовые

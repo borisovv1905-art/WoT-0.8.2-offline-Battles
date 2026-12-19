@@ -1,6 +1,7 @@
 """WoT Classic LAN desktop launcher. Game controls are exchanged via local JSON."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import json
 import subprocess
 import sys
 import zipfile
@@ -11,7 +12,7 @@ try:
     from PySide6.QtNetwork import QNetworkInterface
     from PySide6.QtWidgets import (
         QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-        QLineEdit, QListWidget, QScrollArea, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
+        QLineEdit, QListWidget, QMenu, QScrollArea, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 except ImportError:
     env_python = Path(__file__).resolve().parents[1] / ".venv/Scripts/python.exe"
     if env_python.exists() and env_python.resolve() != Path(sys.executable).resolve():
@@ -32,8 +33,10 @@ MAP_NAMES = {
     "31_airfield": "Аэродром", "33_fjord": "Фьорды", "34_redshire": "Редшир",
     "35_steppes": "Степи", "36_fishing_bay": "Рыбацкая бухта", "37_caucasus": "Перевал",
     "38_mannerheim_line": "Линия Маннергейма", "39_crimea": "Южный берег",
+    "42_north_america": "Порт", "44_north_america": "Лайв Окс",
+    "45_north_america": "Хайвей", "47_canada_a": "Тихий берег", "51_asia": "Хребет Дракона",
 }
-ERRORS = {"not_ready": "Подождите готовности всех игроков", "empty_team": "Одна команда пуста",
+ERRORS = {"invalid_target": "Игрок уже вышел из комнаты", "not_ready": "Подождите готовности всех игроков", "empty_team": "Одна команда пуста",
           "team_full": "В команде максимум 15 мест", "owner_only": "Доступно ведущему",
           "select_T-34-85": "Не удалось выдать Т-34-85. Проверьте версию мода.",
           "too_many_players": "Слишком много игроков для режима", "teams_locked": "Команды закреплены"}
@@ -100,7 +103,7 @@ def panel(parent):
 class Panorama(QWidget):
     def __init__(self):
         super().__init__()
-        self.setFixedHeight(135)
+        self.setFixedHeight(127)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 14, 20, 16)
         layout.addStretch()
@@ -137,6 +140,76 @@ class Panorama(QWidget):
         painter.end()
 
 
+class SquadList(QListWidget):
+    """Drag only player IDs. The server owns both rosters."""
+    def __init__(self, ui, team):
+        super().__init__()
+        self.ui, self.team = ui, team
+        self.setDragDropMode(QListWidget.DragDrop)
+        self.setDefaultDropAction(Qt.CopyAction)
+        self.setDropIndicatorShown(False)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self.menu)
+
+    def accepts(self, event):
+        src = event.source()
+        return (isinstance(src, SquadList) and src is not self and src.ui is self.ui
+                and self.ui.can_move() and src.currentItem() is not None
+                and src.currentItem().data(Qt.UserRole) is not None)
+
+    def startDrag(self, actions):
+        self.ui.dragging = True
+        try:
+            super().startDrag(Qt.CopyAction)
+        finally:
+            self.ui.dragging = False
+
+    def dragEnterEvent(self, event):
+        event.acceptProposedAction() if self.accepts(event) else event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        if not self.accepts(event):
+            event.ignore()
+            return
+        source = event.source()
+        pid = source.currentItem().data(Qt.UserRole)
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
+        self.ui.move_player(pid, self.team)
+
+    def menu(self, pos):
+        item = self.itemAt(pos)
+        if not item or not self.ui.leading() or item.data(Qt.UserRole) is None:
+            return
+        pid = item.data(Qt.UserRole)
+        ui = self.ui
+        session = ui.room.get("session")
+        player = next((p for p in ui.room["players"] if p["id"] == pid), None)
+        if not player:
+            return
+        menu = QMenu(self)
+        menu.setStyleSheet("QMenu {background:#20292e;} QMenu::item {padding:7px 18px;} QMenu::item:selected {background:#42525c;}")
+        move = menu.addAction("Перевести в другую команду")
+        move.setEnabled(ui.can_move())
+        transfer = menu.addAction("Передать ведущего")
+        kick = menu.addAction("Исключить из комнаты")
+        transfer.setEnabled(pid != ui.room["me"])
+        kick.setEnabled(pid != ui.room["me"])
+        choice = menu.exec(self.viewport().mapToGlobal(pos))
+        if not choice or ui.room.get("session") != session or not ui.leading():
+            return
+        if choice == move:
+            ui.move_player(pid, 3 - self.team)
+            return
+        verb = "Исключить игрока" if choice == kick else "Передать роль ведущего игроку"
+        if QMessageBox.question(ui, "Управление комнатой", f"{verb} {player['name']}?") == QMessageBox.Yes:
+            if ui.room.get("session") == session and ui.leading():
+                ui.command("kick" if choice == kick else "transfer", target=pid)
+
+
 class Launcher(QWidget):
     def __init__(self):
         super().__init__()
@@ -151,6 +224,9 @@ class Launcher(QWidget):
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.job = None
         self.dirty = False
+        self.preset = self.read_preset()
+        self.entered = None
+        self.dragging = False
         viewport = QScrollArea()
         viewport.setFrameShape(QFrame.NoFrame)
         viewport.setStyleSheet("QScrollArea {background:#101518;}")
@@ -163,7 +239,7 @@ class Launcher(QWidget):
         outer.addWidget(viewport)
         main = QVBoxLayout(content)
         main.setContentsMargins(22, 16, 22, 18)
-        main.setSpacing(14)
+        main.setSpacing(10)
         top = row(main)
         top.addWidget(label("WoT  /  CLASSIC LAN", "brand"))
         top.addWidget(label("   0.8.2", "tag"))
@@ -204,14 +280,14 @@ class Launcher(QWidget):
         left.addStretch()
         self.note = label("")
         self.note.setWordWrap(True)
-        self.note.setMinimumHeight(62)
+        self.note.setMinimumHeight(58)
         left.addWidget(self.note)
-        self.launch = button("Запустить игру", self.play, True)
+        self.launch = button("Запустить игру", self.play_or_return, True)
         self.launch.setMinimumHeight(32)
         left.addWidget(self.launch)
 
         right = QVBoxLayout()
-        right.setSpacing(9)
+        right.setSpacing(6)
         body.addLayout(right, 2)
         self.banner = Panorama()
         right.addWidget(self.banner)
@@ -244,6 +320,9 @@ class Launcher(QWidget):
         self.hint = label("")
         self.hint.setWordWrap(True)
         right.addWidget(self.hint)
+        self.difficulty = label("Сложность ботов   ·   Задана модом", "sub")
+        self.difficulty.setToolTip("Раздельная настройка сложности команд пока не поддерживается ИИ.")
+        right.addWidget(self.difficulty)
         teams = row(right)
         right.setStretchFactor(teams, 1)
         self.teams = []
@@ -251,9 +330,8 @@ class Launcher(QWidget):
             side = panel(teams)
             heading = label(f"Команда {team}", "title")
             side.addWidget(heading)
-            roster = QListWidget()
+            roster = SquadList(self, team)
             roster.setMinimumHeight(88)
-            roster.setSelectionMode(QListWidget.NoSelection)
             side.addWidget(roster)
             join = button("Перейти сюда", lambda checked=False, t=team: self.command("team", team=t))
             side.addWidget(join)
@@ -274,6 +352,41 @@ class Launcher(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(400)
+
+    def read_preset(self):
+        try:
+            obj = json.loads(self.settings.value("match", "null"))
+            if (isinstance(obj, dict) and obj.get("mode") in lan.MODES.values()
+                    and obj.get("map") in MAP_NAMES and isinstance(obj.get("bots"), list)
+                    and len(obj["bots"]) == 2 and all(type(n) is int and 0 <= n <= 15 for n in obj["bots"])):
+                return {key: obj[key] for key in ("mode", "map", "bots")}
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def leading(self):
+        return self.room.get("phase") == "waiting" and self.room.get("me") == self.room.get("owner")
+
+    def planning(self):
+        return self.role.currentIndex() == 0 and self.room.get("phase") in (None, "closed", "hangar")
+
+    def can_move(self):
+        return self.leading() and not self.dirty and self.room["mode"] not in ("coop", "white_tiger")
+
+    def move_player(self, pid, team):
+        if self.can_move():
+            if pid == self.room["me"]:
+                self.command("team", team=team)
+            else:
+                self.command("move", target=pid, team=team)
+
+    def play_or_return(self):
+        if self.planning() and self.dirty:
+            self.configure()
+        if self.room.get("phase") == "hangar":
+            self.command("rejoin")
+        else:
+            self.play()
 
     def folder(self):
         return Path(self.game.text())
@@ -330,6 +443,9 @@ class Launcher(QWidget):
         else:
             self.address.setCurrentText(self.settings.value("guest", ""))
             self.address.lineEdit().setPlaceholderText("IP друга")
+
+        if self.room.get("phase") in (None, "closed", "hangar"):
+            self.render(self.room)
 
     def address_changed(self):
         self.connection.setText("Сервер не проверен")
@@ -442,10 +558,15 @@ class Launcher(QWidget):
             return False
 
     def configure(self):
-        if self.command("settings", mode=self.mode, map=self.maps.currentData(),
-                        bots=[spin.value() for spin in self.counts]):
+        options = dict(mode=self.mode, map=self.maps.currentData(),
+                       bots=[spin.value() for spin in self.counts])
+        if self.planning() or (self.leading() and self.command("settings", **options)):
+            self.preset = options
+            self.settings.setValue("match", json.dumps(options))
             self.dirty = False
             self.controls()
+            if self.planning():
+                self.status.setText("Сохранено. Войдите первым через «В бой!», чтобы применить настройки.")
 
     def toggle_ready(self):
         self.command("ready", ready=not self.me.get("ready", False))
@@ -465,21 +586,31 @@ class Launcher(QWidget):
 
     def controls(self):
         waiting = self.room.get("phase") == "waiting"
-        owner = waiting and self.room.get("me") == self.room.get("owner")
+        owner = self.leading()
+        edit = owner or self.planning()
+        self.apply.setText("Сохранить" if self.planning() else "Применить")
+        for _, roster, _ in self.teams:
+            roster.setDragEnabled(self.can_move())
+            roster.setAcceptDrops(self.can_move())
         tiger = self.mode == "white_tiger"
         for mode, widget in self.modes.items():
-            widget.setEnabled(owner)
+            widget.setEnabled(edit)
             widget.setChecked(mode == self.mode)
-        self.maps.setEnabled(owner and not tiger)
+        self.maps.setEnabled(edit and not tiger)
         for spin in self.counts:
-            spin.setEnabled(owner and not tiger)
+            spin.setEnabled(edit and not tiger)
         self.count_label.setText("Размер команд" if self.mode == "random" else "Боты  1 / 2")
         self.banner.show_map(self.folder(), self.maps.currentData() or "04_himmelsdorf")
-        self.apply.setEnabled(owner and self.dirty)
+        self.apply.setEnabled(edit and self.dirty)
         self.ready.setEnabled(waiting and not self.dirty)
         in_game = waiting or self.room.get("phase") == "battle"
-        self.launch.setEnabled(not in_game)
+        self.launch.setEnabled(not in_game and self.room.get("phase") != "joining")
         self.launch.setText("Игра запущена" if in_game else "Запустить игру")
+        if self.room.get("phase") == "hangar":
+            self.launch.setText("Вернуться в комнату")
+        elif self.room.get("phase") == "joining":
+            self.launch.setText("Входим в комнату…")
+        self.difficulty.setVisible(not tiger and any(spin.value() for spin in self.counts))
         self.start.setEnabled(owner and not self.dirty and all(p["ready"] for p in self.room["players"]))
         self.hint.setText({
             "random": "Свободные места в обеих командах займут боты.",
@@ -487,7 +618,9 @@ class Launcher(QWidget):
             "coop": "Все игроки в первой команде. Добавьте противников во вторую.",
             "white_tiger": "Т-34-85 против Tiger (P)   •   15 000 HP   •   750 урона   •   15 с перезарядки",
         }[self.mode])
-        if self.dirty:
+        if self.dirty and self.planning():
+            self.status.setText("Нажмите «Сохранить» перед входом в комнату.")
+        elif self.dirty:
             self.status.setText("Примените настройки. Всем игрокам нужно будет подтвердить готовность.")
 
     def render(self, data):
@@ -497,17 +630,21 @@ class Launcher(QWidget):
         players = data.get("players", [])
         self.me = next((p for p in players if p["id"] == data.get("me")), {})
         self.ready.setText("Снять готовность" if self.me.get("ready") else "Готов")
-        if not waiting or previous.get("session") != data.get("session") or not self.dirty:
-            self.mode = data.get("mode", "random")
+        entering = waiting and self.entered != data.get("session")
+        if waiting:
+            self.entered = data.get("session")
+        if not self.leading() or entering or not self.dirty:
+            options = self.preset if self.planning() and self.preset else data
+            self.mode = options.get("mode", "random")
             self.maps.blockSignals(True)
             self.maps.clear()
-            for key in data.get("map_pool", ["04_himmelsdorf"]):
+            for key in data.get("map_pool", MAP_NAMES):
                 self.maps.addItem(MAP_NAMES.get(key, key), key)
             if data.get("map") and self.maps.findData(data["map"]) < 0:
                 self.maps.addItem(MAP_NAMES.get(data["map"], data["map"]), data["map"])
-            self.maps.setCurrentIndex(max(0, self.maps.findData(data.get("map"))))
+            self.maps.setCurrentIndex(max(0, self.maps.findData(options.get("map", "04_himmelsdorf"))))
             self.maps.blockSignals(False)
-            for spin, value in zip(self.counts, data.get("bots", [15, 15])):
+            for spin, value in zip(self.counts, options.get("bots", [15, 15])):
                 spin.blockSignals(True)
                 spin.setValue(value)
                 spin.blockSignals(False)
@@ -524,6 +661,8 @@ class Launcher(QWidget):
                     state = f"{p['health']} HP"
                 roster.addItem(f"{name}    ·    {tank}    ·    {state}")
                 item = roster.item(roster.count()-1)
+                item.setData(Qt.UserRole, p["id"])
+                item.setData(Qt.UserRole + 1, item.text())
                 item.setToolTip(item.text())
                 if p.get("ready"):
                     item.setForeground(QColor("#89d9b5"))
@@ -540,7 +679,9 @@ class Launcher(QWidget):
             else:
                 self.status.setText("Подтвердите готовность перед стартом." if not self.me.get("ready") else "Ждём остальных игроков.")
         if waiting:
-            self.note.setText("Вы в комнате. Звезда отмечает ведущего.")
+            self.note.setText("★ Вы ведущий. Перетащите игрока в другую команду или нажмите на него правой кнопкой."
+                              if self.leading() else "★ Ведущий меняет карту и запускает бой.")
+            self.show_latency(data.get("latency", {}))
         elif previous.get("phase") == "waiting":
             self.note.setText("Комната ожидания закрыта.")
         if data.get("phase") == "battle":
@@ -553,10 +694,31 @@ class Launcher(QWidget):
                 self.status.setText(self.status.text() + f"    •    Победила команда {data['result']['winner']}")
         if data.get("phase") == "battle":
             self.banner.caption.setText("БОЙ")
+        if data.get("phase") == "hangar":
+            self.status.setText("Выберите танк в ангаре и нажмите «Вернуться в комнату».")
+        if self.planning():
+            self.banner.caption.setText("ПОДГОТОВКА БОЯ")
+            if data.get("phase") != "hangar":
+                self.status.setText("Можно заранее выбрать карту и режим. Затем нажмите «В бой!» в ангаре.")
         self.controls()
+        if (entering and self.leading() and self.preset and self.role.currentIndex() == 0
+                and self.preset["map"] in data.get("map_pool", [])
+                and any(data.get(k) != v for k, v in self.preset.items())):
+            self.command("settings", **self.preset)
         if data.get("status"):
             code = data["status"].split(": ")[-1]
             self.status.setText(ERRORS.get(code, data["status"]))
+
+    def show_latency(self, samples):
+        for _, roster, _ in self.teams:
+            for i in range(roster.count()):
+                item = roster.item(i)
+                pid = item.data(Qt.UserRole)
+                if pid is not None:
+                    ms = samples.get(str(pid))
+                    txt = item.data(Qt.UserRole + 1)
+                    item.setText(f"{ms} мс   ·   {txt}" if ms is not None else f"…   ·   {txt}")
+                    item.setToolTip(item.text())
 
     def tick(self):
         if self.job and self.job[0].done():
@@ -576,10 +738,16 @@ class Launcher(QWidget):
             self.serve.setText("Запустить сервер")
             self.connection.setText("Сервер остановлен")
             self.note.setText("Сервер остановлен." if self.stopped else "Ошибка запуска. Проверьте, свободен ли порт 28782. См. server/launcher.log")
+        if self.dragging:
+            return
         data = lan.read_room(self.folder())
         data.pop("timestamp", None)
         if data != self.room:
-            self.render(data)
+            if data.get("phase") == "waiting" and dict(self.room, latency=data.get("latency")) == data:
+                self.room = data
+                self.show_latency(data.get("latency", {}))
+            else:
+                self.render(data)
 
     def closeEvent(self, event):
         if self.job:

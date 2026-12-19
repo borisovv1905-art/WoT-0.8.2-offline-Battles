@@ -21,7 +21,7 @@ from gui.mods.offhangar import vehicle_pose
 
 
 PROTOCOL_VERSION = 9
-CLIENT_BUILD = '1.8.60-native-experimental-20260815'
+CLIENT_BUILD = '1.8.60-lan-room-2'
 POLL_INTERVAL = 1.0 / 60.0
 INPUT_INTERVAL = 1.0 / 30.0
 BOT_STATE_INTERVAL = 1.0 / 30.0
@@ -998,7 +998,8 @@ class LANClient(object):
 		if self.connected and now - self._last_ping >= PING_INTERVAL:
 			self._last_ping = now
 			self._ping_seq += 1
-			self._send({'type': 'ping', 'seq': self._ping_seq, 'client_time': now})
+			self._send({'type': 'ping', 'seq': self._ping_seq, 'client_time': now,
+				'rtt_ms': None if self.rtt_ms is None else int(round(self.rtt_ms))})
 		messages = []
 		with self._pending_lock:
 			if self._pending:
@@ -1353,6 +1354,8 @@ class LANClient(object):
 				return
 			self.player._offhangar_network_events = message.get('events') or []
 			_handle_events(self.player, message.get('events') or [])
+		elif kind == 'latency' and self.phase == 'waiting':
+			self.room_latency = message.get('samples', {})
 		elif kind == 'pong':
 			client_time = _finite_float(message.get('client_time'), 0.0)
 			if client_time > 0.0:
@@ -1684,6 +1687,12 @@ def stop_for_player(player):
 	client = (getattr(player, '_offhangar_network_client', None) if player is not None else None) or g_lan_client
 	if client is not None:
 		client.stop()
+		if client.phase == 'battle':
+			try:
+				from gui.mods.offhangar.lan_waiting_room import watch_hangar
+				watch_hangar()
+			except Exception as error:
+				LOG_ERROR('LAN hangar callback unavailable: %s' % error)
 	g_lan_client = None
 	if player is not None:
 		player._offhangar_network_client = None
