@@ -407,8 +407,32 @@ def _build_wide_4row_formations(graph, poses, team, gameplay=None):
 		return poses
 
 
+# Standard battle, 0.8.2. World coordinates on the 4 m terrain grid.
+# Slot zero is the frame origin. Leave the flag clear between the rear pairs.
+_HIMMEL_ROWS = {
+	1: ((-222, (2, -10, 14, -22, 26)),
+		(-234, (-6, 10, -18, 22, -30, 34)),
+		(-246, (-10, 14, -22, 26))),
+	2: ((330, (50, 82, 38, 94, 62)),
+		(342, (74, 58, 86, 46, 98, 34)),
+		(354, (82, 54, 94, 42))),
+}
+
+
+def _himmel_formation(graph, team):
+	"""Use the complete layout or keep the original formation for this side."""
+	points = []
+	for z, columns in _HIMMEL_ROWS[team]:
+		for x in columns:
+			ground = nearest_ground_point(graph, x, z, max_radius=0)
+			if not ground or ground[0] != x or ground[2] != z:
+				return None
+			points.append((x, ground[1], z, 0.0 if team == 1 else 3.141592653589793))
+	return points
+
+
 def spawn_pose(graph, team, slot, gameplay=None):
-	"""Return one offline-validated wide 4-row multi-directional spawn pose."""
+	"""Return a stable world pose shared by the player and bot spawners."""
 	try:
 		team = int(team)
 		slot = int(slot)
@@ -425,6 +449,11 @@ def spawn_pose(graph, team, slot, gameplay=None):
 		poses = formations.get(str(team)) if isinstance(formations, dict) else None
 		if not poses or team not in (1, 2) or slot < 0 or slot >= 15:
 			return None
+		if gp in ('', 'ctf') and _short_map_name(graph.get('map')) == '04_himmelsdorf':
+			layouts = graph.setdefault('_himmel_layouts', {})
+			if team not in layouts:
+				layouts[team] = _himmel_formation(graph, team)
+			poses = layouts[team] or poses
 		pose = poses[slot]
 		if len(pose) != 4:
 			return None
