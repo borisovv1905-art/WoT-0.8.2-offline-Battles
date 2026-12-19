@@ -1,5 +1,9 @@
 ﻿import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
+import team_train
 
 import numpy as np
 from team_train import MODEL, ROOT, RUSH, TEST, TRAIN, Team, check, cu
@@ -42,6 +46,21 @@ class TeamTests(unittest.TestCase):
 
 
 class LargeTeamTests(unittest.TestCase):
+    def test_resume_large(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'team15.json'
+            original = team_train.LARGE.read_bytes()
+            path.write_bytes(original)
+            sim = Team(ROOT, 15)
+            self.addCleanup(check_context, sim.ctx)
+            with patch.multiple(team_train, HERE=Path(folder), LARGE=path):
+                team_train.train(sim, 1, resume=True, seed=123)
+                candidate = json.loads(team_train.continuation(123, 15).read_text())
+                self.assertEqual(candidate['parent_generation'], json.loads(original)['generation'])
+                self.assertEqual(candidate['team_size'], 15)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(team_train.continuation(123, 3).exists())
+
     def test_large_team(self):
         sim = Team(ROOT, 15)
         self.addCleanup(check_context, sim.ctx)

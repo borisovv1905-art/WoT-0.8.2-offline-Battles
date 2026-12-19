@@ -85,7 +85,9 @@ LARGE = HERE / 'team15.json'
 CONTINUED = HERE / 'team_continued.json'
 
 
-def continuation(seed):
+def continuation(seed, size=3):
+    if size == 15:
+        return HERE / f'team15_continued_{seed}.json'
     return CONTINUED if seed == 20261220 else HERE / f'team_continued_{seed}.json'
 
 
@@ -94,7 +96,7 @@ def train(sim, generations, resume=False, seed=20261220):
     mean, std = np.zeros(24), np.ones(24)
     rivals = [RUSH]
     if resume:
-        parent = json.loads(MODEL.read_text())
+        parent = json.loads((LARGE if sim.size == 15 else MODEL).read_text())
         mean = np.array(parent['weights'])
         std.fill(.35)
         rng = np.random.default_rng(seed)
@@ -118,13 +120,15 @@ def train(sim, generations, resume=False, seed=20261220):
             print(g, 'validation', val[:5], flush=True)
     if resume:
         champion.update(seed=seed, parent_generation=parent['generation'], parent_steps=parent['steps'])
-    output = LARGE if sim.size == 15 else (continuation(seed) if resume else MODEL)
+    output = continuation(seed, sim.size) if resume else (LARGE if sim.size == 15 else MODEL)
     champion.update(team_size=sim.size)
     output.write_text(json.dumps(champion)+'\n', encoding='ascii')
 
 
 def compare(sim, run_seed=20261220):
-    old, new = [json.loads(p.read_text())['weights'] for p in (MODEL, continuation(run_seed))]
+    source = LARGE if sim.size == 15 else MODEL
+    old, new = [json.loads(p.read_text())['weights']
+                for p in (source, continuation(run_seed, sim.size))]
     for seed in (7149301, 42051873):
         rows = np.concatenate([sim.play([old, new], 8192, seed+i, [RUSH],
                                         fixed=i, test=True) for i in range(4)], axis=1)
@@ -164,16 +168,16 @@ if __name__ == '__main__':
     parser.add_argument('--train', type=int, default=0)
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--resume', action='store_true',
-                        help='Start from team.json weights and save separately')
+                        help='Start from the selected team size weights and save separately')
     parser.add_argument('--resume-seed', type=int, default=20261220)
     args = parser.parse_args()
-    if args.size == 15 and args.resume:
-        parser.error('--resume is only for 3v3')
     sim = Team(args.root, args.size)
     try:
         if args.train > 0:
             train(sim, args.train, args.resume, args.resume_seed)
-        if args.size == 15:
+        if args.resume:
+            compare(sim, args.resume_seed)
+        elif args.size == 15:
             parent, new = [json.loads(p.read_text())['weights'] for p in (MODEL, LARGE)]
             matches = np.concatenate([sim.play([parent, new], 4096, 851923+i, [RUSH],
                                       fixed=i, test=True) for i in range(4)], axis=1)
@@ -181,8 +185,6 @@ if __name__ == '__main__':
                 print(label, outcomes(rows), rows.mean(axis=0, dtype=float).round(4),
                       'silent', int((rows[:, 4]==0).sum()))
             print('15 vs 3', outcomes(sim.play([new], 16384, 922713, [parent], fixed=3, test=True)[0]))
-        elif args.resume:
-            compare(sim, args.resume_seed)
         else:
             evaluate(sim)
     finally:
