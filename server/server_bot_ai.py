@@ -183,6 +183,8 @@ class BotPlanner(object):
     """Server-side route, focus-fire, and last-contact order coordinator."""
 
     def __init__(self):
+        self.team_routes = {}
+        self.team_weights = None
         self.armor_policy = load_armor_policy()
         self.duelist = load_duelist()
         self.revision = 0
@@ -200,7 +202,42 @@ class BotPlanner(object):
         self._artillery_states = {}
         self._base_defense = {1: {}, 2: {}}
 
+    def configure_team(self, manifest, navigation):
+        """Translate the learned opening into the server's shared coordinates."""
+        path = os.path.join(os.path.dirname(__file__), "..", "rl", "team.json")
+        with open(path, encoding="utf8") as source:
+            weights = json.load(source)["weights"]
+        if len(weights) != 24 or not all(math.isfinite(x) for x in weights):
+            raise ValueError("Invalid team policy")
+        roles = {"heavyTank": 0, "mediumTank": 1, "lightTank": 2}
+        lanes = ("rail_west", "station_street", "center_square", "banana", "hill")
+        assignments = {}
+        for team in (1, 2):
+            routes = {r["id"]: r["waypoints"] for r in navigation.team_routes[str(team)]}
+            lengths = [sum(math.hypot(a[0]-b[0], a[1]-b[1])
+                           for a, b in zip(routes[k], routes[k][1:])) for k in lanes]
+            used = [0]*5
+            lineup = [(roles.get(b["profile"].get("class_tag"), 3), b["id"])
+                      for b in manifest if b["team"] == team]
+            for role, bot_id in sorted(lineup):
+                if role == 3:
+                    continue
+                choices = [k for k in range(5) if (role, k) not in ((0, 0), (2, 3))]
+                lane = max(choices, key=lambda k: weights[5*role+k] + weights[15]*used[k]
+                           + weights[16]*lengths[k]/1000)
+                used[lane] += 1
+                points = []
+                for x, z, hold in routes[lanes[lane]]:
+                    grid = navigation.grid
+                    y = grid._baked_cell_height(grid.cell_for((x, 0, z))) or 0
+                    sx, sy, sz = navigation._shared((x, y, z))
+                    points.append(dict(x=sx, y=sy, z=sz, hold=bool(hold)))
+                assignments[bot_id] = dict(id=lanes[lane], waypoints=points)
+        self.team_weights, self.team_routes = weights, assignments
+
     def reset(self):
+        self.team_routes = {}
+        self.team_weights = None
         self.revision = 0
         self._contacts = {1: {}, 2: {}}
         self._last_orders = None
@@ -356,6 +393,9 @@ class BotPlanner(object):
         known_targets = self.known_targets(bot_states, players)
         contacts = self._prune_contacts(known_targets, now)
         bots = self._alive_bots(manifest, bot_states)
+        for bot in bots:
+            if bot["id"] in self.team_routes:
+                bot["route"] = self.team_routes[bot["id"]]
         self._prune_tactical_state(bots, known_targets, now)
         defenders = self._update_base_defense(bots, contacts, defense, now)
         self._cover_reservations = set()
@@ -364,8 +404,9 @@ class BotPlanner(object):
             team_bots = sorted((bot for bot in bots if bot["team"] == team),
                                key=lambda value: value["id"])
             protected_ids = set(defenders.get(team, {}))
-            self._rebalance_routes(
-                team, team_bots, contacts[team], now, protected_ids)
+            if not self.team_routes:
+                self._rebalance_routes(
+                    team, team_bots, contacts[team], now, protected_ids)
             assignments = self._assign_targets(team_bots, contacts[team], now)
             assignments = self._prioritize_base_invaders(
                 team, team_bots, contacts[team], assignments,
@@ -868,6 +909,13 @@ class BotPlanner(object):
                 score = 0.0
                 score += contact["health"] / float(max(1, contact["max_health"])) * 28.0
                 score += distance * 0.018
+                if bot["id"] in self.team_routes:
+                    w = self.team_weights
+                    shells = bot["profile"].get("shells") or [{}]
+                    alpha = _number(shells[0].get("damage"))
+                    missing = 1 - contact["health"]/max(1, contact["max_health"])
+                    score = -28*(w[17]*missing + w[18]*distance/400
+                                 + w[19]*int(contact["health"] <= alpha))
                 if bot.get("white_tiger"):
                     # Prefer nearby side/rear threats, still gated by the LOS test above.
                     yaw = _number(bot["state"].get("yaw"))

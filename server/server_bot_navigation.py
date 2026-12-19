@@ -292,6 +292,7 @@ class BotPathResolver(object):
                            baked_graph=graph)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self.map_name = str(map_name)
+        self.team_routes = graph.get('routes', {})
         self.graph_path = path
         self.graph_sha256 = digest
         self.grid = grid

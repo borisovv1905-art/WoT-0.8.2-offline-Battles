@@ -561,7 +561,7 @@ class BattleState:
         self.map_name = self._choose_map()
         self.max_players = max(1, min(int(max_players), 30))
         self.mode = "random"
-        self.bot_counts = [15, 15]
+        self.bot_counts = [3, 3] if os.getenv('WOT_TEAM_TEST') == '1' else [15, 15]
         self.players: Dict[int, Player] = {}
         self.next_id = 1
         # Keep teams balanced, but do not permanently pin the room creator to
@@ -1241,6 +1241,15 @@ class BattleState:
                 _server_log("BOT NAV unavailable map=%s error=%s" % (
                     self.map_name, error))
                 return False
+            if (os.getenv("WOT_TEAM_TEST") == "1" and self.mode == "random" and
+                    self.map_name == "04_himmelsdorf" and self.bot_counts == [3, 3]):
+                try:
+                    self.bot_planner.configure_team(manifest, self.bot_navigation)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    _server_log("TEAM 3v3 unavailable, using default AI: %s" % error)
+                else:
+                    _server_log("TEAM 3v3 routes " + str({
+                        k: v["id"] for k, v in self.bot_planner.team_routes.items()}))
             self.bot_manifest = manifest
             if not self.bot_states:
                 self.bot_states = states
