@@ -78,25 +78,49 @@ class Team(CudaKernel):
                         (n, batch, seed, len(pool), fixed, capture), batch*n)
 
 
-def train(sim, generations):
+CONTINUED = HERE / 'team_continued.json'
+
+
+def train(sim, generations, resume=False):
     rng = np.random.default_rng(20261219)
     mean, std = np.zeros(24), np.ones(24)
+    rivals = [RUSH]
+    if resume:
+        parent = json.loads(MODEL.read_text())
+        mean = np.array(parent['weights'])
+        std.fill(.35)
+        rng = np.random.default_rng(20261220)
+        rivals.append(mean.copy())
     snapshots = []
     best = -np.inf
     for g in range(1, generations+1):
         pop = rng.normal(mean, std, (64, 24))
-        scores = sim.play(pop, 1024, int(rng.integers(1, 2**31)), [RUSH, *snapshots])
+        scores = sim.play(pop, 1024, int(rng.integers(1, 2**31)), [*rivals, *snapshots])
         elite = pop[scores[:, :, 0].mean(axis=1).argsort()[-10:]]
         mean = .25*mean+.75*elite.mean(axis=0)
         std = np.maximum(.09, .4*std+.6*elite.std(axis=0))
         if g%10 == 0 or g == generations:
             snapshots = (snapshots+[mean.copy()])[-3:]
-            val = sim.play([mean], 4096, 9485732, [RUSH])[0].mean(axis=0)
+            val = sim.play([mean], 4096, 9485732, rivals)[0].mean(axis=0)
             if val[0] > best:
                 best = val[0]
                 champion = dict(generation=g, weights=mean.round(7).tolist(), steps=generations)
             print(g, 'validation', val[:5], flush=True)
-    MODEL.write_text(json.dumps(champion)+'\n', encoding='ascii')
+    if resume:
+        champion.update(parent_generation=parent['generation'], parent_steps=parent['steps'])
+    (CONTINUED if resume else MODEL).write_text(json.dumps(champion)+'\n', encoding='ascii')
+
+
+def compare(sim):
+    old, new = [json.loads(p.read_text())['weights'] for p in (MODEL, CONTINUED)]
+    for seed in (7149301, 42051873):
+        rows = np.concatenate([sim.play([old, new], 8192, seed+i, [RUSH],
+                                        fixed=i, test=True) for i in range(4)], axis=1)
+        for label, results in zip(('parent', 'continued'), rows):
+            print(seed, label, outcomes(results), results.mean(axis=0, dtype=float).round(5),
+                  'silent', int((results[:, 4]==0).sum()))
+    print('continued vs parent', outcomes(sim.play([new], 32768, 294273, [old],
+                                                  fixed=3, test=True)[0]))
 
 
 def evaluate(sim):
@@ -126,11 +150,16 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--train', type=int, default=0)
     parser.add_argument('--root', type=Path, default=ROOT)
+    parser.add_argument('--resume', action='store_true',
+                        help='Start from team.json weights and save separately')
     args = parser.parse_args()
     sim = Team(args.root)
     try:
         if args.train > 0:
-            train(sim, args.train)
-        evaluate(sim)
+            train(sim, args.train, args.resume)
+        if args.resume:
+            compare(sim)
+        else:
+            evaluate(sim)
     finally:
         check(cu.cuCtxDestroy(sim.ctx))
