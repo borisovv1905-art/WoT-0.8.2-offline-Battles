@@ -4,7 +4,24 @@
 
 Команды для PowerShell из папки проекта. При первом запуске можно открыть GitHub Desktop, выбрать форк и открыть терминал репозитория. Результат — отдельная ветка на GitHub. Основная ветка main остаётся на прежней версии.
 
-## Лаунчер · feature/launcher
+## Статистика · feature/statistics
+
+Для проверки вдвоём можно собрать архив текущей ветки локально. Оба игрока должны обновить LAN при закрытой игре.
+
+~~~powershell
+git archive --format=zip -o ../WoT-LAN-stats.zip feature/statistics
+~~~
+
+Для публикации после проверки в игре
+
+~~~powershell
+git switch feature/statistics
+git status -sb
+git log --oneline origin/main..HEAD
+git push -u origin feature/statistics
+~~~
+
+## Лаунчер · feature/launcher (архив)
 
 Перед совместной проверкой можно отправить ветку в свой форк и передать другу [архив ветки](https://github.com/borisovv1905-art/WoT-0.8.2-offline-Battles/archive/refs/heads/feature/launcher.zip). Ссылка заработает после push. До этого архив можно собрать локально командой `git archive --format=zip -o ../WoT-LAN.zip feature/launcher`.
 

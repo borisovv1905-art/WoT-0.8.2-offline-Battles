@@ -21,6 +21,7 @@ except ImportError:
 
 import deploy
 import lan_support as lan
+from match_history import History
 
 MAP_NAMES = {
     "01_karelia": "Карелия", "02_malinovka": "Малиновка", "03_campania": "Пагорки",
@@ -246,6 +247,7 @@ class Launcher(QWidget):
         top.addStretch()
         self.connection = label("Сервер не проверен")
         top.addWidget(self.connection)
+        top.addWidget(button("Статистика", self.open_history))
         body = row(main)
         body.setSpacing(16)
         left = panel(body)
@@ -352,6 +354,11 @@ class Launcher(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(400)
+
+    def open_history(self):
+        dialog = History(self, self.folder(), MAP_NAMES)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.open()
 
     def read_preset(self):
         try:
