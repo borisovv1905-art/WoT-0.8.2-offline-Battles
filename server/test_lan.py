@@ -235,6 +235,19 @@ class RoomTests(unittest.TestCase):
 
 
 class TcpTests(unittest.TestCase):
+    def test_exclusive_listener(self):
+        with lan.ThreadedTCPServer(("127.0.0.1", 0), lan.ClientHandler) as first:
+            with self.assertRaises(OSError):
+                with lan.ThreadedTCPServer(first.server_address, lan.ClientHandler):
+                    pass
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                with socket.socket() as legacy:
+                    legacy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    with self.assertRaises(OSError):
+                        legacy.bind(first.server_address)
+        with lan.ThreadedTCPServer(first.server_address, lan.ClientHandler):
+            pass
+
     def test_real_connections(self):
         for count in (2, 5, 10):
             with self.subTest(count=count), lan.ThreadedTCPServer(("127.0.0.1", 0), lan.ClientHandler) as server:

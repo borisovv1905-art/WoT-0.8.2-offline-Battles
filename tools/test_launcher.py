@@ -1,5 +1,7 @@
 """Run with .venv/Scripts/python -B -m unittest discover -s tools."""
 import json
+import socket
+import subprocess
 import os
 from pathlib import Path
 import sys
@@ -43,6 +45,139 @@ class LauncherTests(unittest.TestCase):
         data.update(options)
         self.state.write_text(json.dumps(data))
         self.w.tick()
+
+    def finish_job(self):
+        self.w.job[0].result(timeout=12)
+        self.w.tick()
+
+    def test_server_controls(self):
+        w = self.w
+        w.discovery.stop()
+        w.network.setCurrentIndex(0)
+        host = "127.0.0.1"
+        with socket.socket() as s:
+            s.bind((host, 0))
+            port = s.getsockname()[1]
+        start = ui.lan.start_server
+        with patch.object(ui.lan, "start_server", side_effect=lambda addr: start(addr, port)), \
+                patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.Yes) as confirm:
+            w.serve.click()
+            self.finish_job()
+            first = w.server
+            self.addCleanup(ui.lan.stop_server, first)
+            self.assertFalse(w.restart.isHidden())
+            status = ui.lan.existing_server(host, port)
+            self.assertIn(status["client_build"], w.versions.text())
+            with self.assertRaisesRegex(ValueError, "уже работает"):
+                start(host, port)
+            confirm.return_value = ui.QMessageBox.No
+            w.restart.click()
+            self.assertIsNone(w.job)
+            self.assertIsNone(first.poll())
+            confirm.return_value = ui.QMessageBox.Yes
+            with socket.create_connection((host, port), timeout=3) as client:
+                hello = dict(type="hello", protocol=status["protocol"], client_build=status["client_build"])
+                client.sendall((json.dumps(hello) + "\n").encode())
+                with client.makefile("rb") as stream:
+                    self.assertEqual(json.loads(stream.readline())["type"], "welcome")
+                    w.restart.click()
+                    self.finish_job()
+                    self.addCleanup(ui.lan.stop_server, w.server)
+                    self.assertEqual(first.returncode, 0)
+                    second = ui.lan.probe(host, port)[1]
+                    self.assertNotEqual(second["instance"], status["instance"])
+                    self.assertEqual(second["players"], 0)
+            w.serve.click()
+            self.finish_job()
+            self.assertIsNone(w.server)
+            self.assertTrue(ui.lan.port_available(host, port))
+            self.assertTrue(w.network.isEnabled())
+
+    def test_close_with_server(self):
+        w = self.w
+        w.discovery.stop()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        process, _, _ = ui.lan.start_server("127.0.0.1", port)
+        self.addCleanup(ui.lan.stop_server, process)
+        w.server = process
+        w.server_controls()
+        event = Mock()
+        with patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.No) as confirm:
+            w.closeEvent(event)
+            event.ignore.assert_called_once()
+            self.assertIsNone(process.poll())
+            confirm.return_value = ui.QMessageBox.Yes
+            with patch.object(ui.QTimer, "singleShot") as again:
+                w.closeEvent(event)
+                self.finish_job()
+                again.assert_called_once_with(0, w.close)
+        self.assertEqual(process.returncode, 0)
+        self.assertTrue(ui.lan.port_available("127.0.0.1", port))
+        self.assertIsNone(w.server)
+
+    def test_unknown_listener(self):
+        import threading
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            other.settimeout(3)
+            def reply():
+                conn, _ = other.accept()
+                with conn:
+                    conn.settimeout(3)
+                    conn.recv(100)
+                    conn.sendall(b"other service\n")
+            thread = threading.Thread(target=reply, daemon=True)
+            thread.start()
+            with self.assertRaisesRegex(ValueError, "не распознан"):
+                ui.lan.start_server(*other.getsockname())
+            thread.join(4)
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(ui.lan.port_available(*other.getsockname()))
+
+    def test_existing_server_on_start(self):
+        w = self.w
+        w.network.setCurrentIndex(0)
+        protocol, build = ui.lan.version(ui.lan.CLIENT)
+        reply = dict(client_build=build, protocol=protocol, phase="waiting", players=0)
+        with patch.object(ui.lan, "existing_server", return_value=reply), \
+                patch.object(ui.lan, "installed_version", return_value=build):
+            w.serve.click()
+            self.finish_job()
+        self.assertIsNone(w.server)
+        self.assertIn("Запустить игру", w.note.text())
+        self.assertIn("Сервер   " + build, w.versions.text())
+        self.assertTrue(w.restart.isHidden())
+
+    def test_detect_external(self):
+        w = self.w
+        w.network.setCurrentIndex(0)
+        reply = dict(client_build="old-test-build", protocol=9)
+        with patch.object(ui.lan, "port_available", return_value=False), \
+                patch.object(ui.lan, "existing_server", return_value=reply):
+            w.discover()
+            self.finish_job()
+        self.assertIn("old-test-build", w.versions.text())
+        self.assertIn(ui.lan.version(ui.lan.CLIENT)[1], w.note.text())
+        self.assertIsNone(w.server)
+        self.assertTrue(w.restart.isHidden())
+
+    def test_launcher_process_exit(self):
+        host = "127.0.0.1"
+        with socket.socket() as s:
+            s.bind((host, 0))
+            port = s.getsockname()[1]
+        script = ("import os,lan_support as lan; "
+                  f"p,_,_=lan.start_server('127.0.0.1',{port}); "
+                  "os._exit(0)")
+        subprocess.run([sys.executable, "-B", "-c", script], cwd=ui.lan.ROOT / "tools",
+                       timeout=15, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        deadline = time.monotonic() + 5
+        while not ui.lan.port_available(host, port) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ui.lan.port_available(host, port))
 
     def test_preset(self):
         w = self.w
