@@ -160,6 +160,9 @@ def save_stats(message):
 	record = dict((k, message[k]) for k in (
 		'match_id', 'team', 'winner', 'mode', 'map', 'vehicle', 'damage_players',
 		'damage_bots', 'kills_players', 'kills_bots', 'shots', 'hits', 'survived'))
+	if message.get('participants'):
+		record['participants'] = message['participants']
+		record['player_id'] = message['player_id']
 	record['finished'] = int(time.time())
 	tmp = path + '.tmp'
 	with io.open(tmp, 'wb') as stream:

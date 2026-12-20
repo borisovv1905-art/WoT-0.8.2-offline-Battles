@@ -141,6 +141,26 @@ class RoomTests(unittest.TestCase):
         self.assertEqual(two["damage_players"], 0)
         self.assertFalse(two["survived"])
 
+    def test_scoreboard(self):
+        bot = self.tiger(3)
+        self.s.players[3].damage_bots = 200
+        self.s.remove_player(3)
+        self.s.update_bot_states(1, {"bots": [dict(bot, fire_seq=1, damage_dealt=720)]})
+        self.assertTrue(self.s.report_bot_human_hit(1, dict(attacker_bot=bot["id"],
+            target=2, shot_seq=1, damage=750, shot_result=2)))
+        self.s.players[1].send = Mock()
+        self.assertTrue(self.s.report_battle_result(1, dict(winner=2)))
+        rows = self.s.players[1].send.call_args[0][0]["participants"]
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(rows[0]["left"])
+        self.assertEqual(rows[0]["damage"], 200)
+        self.assertIsNone(rows[0]["survived"])
+        self.assertEqual((rows[-1]["damage"], rows[-1]["kills"]), (720, 1))
+        self.assertTrue(rows[-1]["bot"])
+        for pid in (1, 2):
+            self.s.remove_player(pid)
+        self.assertFalse(self.s.left_results or self.s.bot_totals or self.s.bot_player_damage)
+
     def test_tiger_killed(self):
         bot = self.tiger(10)
         for i in (1, 2, 3):
