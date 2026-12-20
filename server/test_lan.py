@@ -118,6 +118,72 @@ class RoomTests(unittest.TestCase):
         self.assertEqual(len(data["bots"]), 10)
         self.assertEqual({p["vehicle"] for p in data["players"]}, {"ussr:MS-1"})
 
+    def test_checkpoint_before_early_exit(self):
+        self.join(2)
+        self.ready()
+        self.s.request_start(1)
+        a, b = self.s.players.values()
+        b.send = Mock()
+        self.s._checkpoint(1)
+        self.s._checkpoint(2)
+        b.send.assert_called_once()
+        self.s.update_input(1, dict(fire_seq=1))
+        self.assertTrue(self.s.report_hit(1, dict(target=2, shot_seq=1, damage=1000)))
+        self.s._checkpoint(3)
+        checkpoint = b.send.call_args[0][0]
+        self.assertEqual(checkpoint["type"], "match_progress")
+        self.assertIsNone(checkpoint["winner"])
+        self.assertFalse(checkpoint["survived"])
+        self.assertEqual(checkpoint["participants"][0]["damage"], 1000)
+        self.assertTrue(self.s.report_battle_result(1, dict(winner=a.team)))
+        self.s._checkpoint(10)
+        final = b.send.call_args[0][0]
+        self.assertEqual(final["type"], "match_stats")
+        self.assertEqual(final["match_id"], checkpoint["match_id"])
+
+    def test_personal_stats(self):
+        self.join(2)
+        self.ready()
+        self.s.request_start(1)
+        a, b = self.s.players.values()
+        a.send, b.send = Mock(), Mock()
+        self.s.update_input(1, dict(fire_seq=3))
+        hit = dict(target=2, shot_seq=1, damage=400)
+        self.assertTrue(self.s.report_hit(1, hit))
+        self.assertFalse(self.s.report_hit(1, hit))
+        self.assertTrue(self.s.report_hit(1, dict(target=2, shot_seq=3, damage=4000)))
+        self.assertFalse(self.s.report_battle_result(2, dict(winner=b.team)))
+        self.assertTrue(self.s.report_battle_result(1, dict(winner=a.team)))
+        self.assertFalse(self.s.report_battle_result(1, dict(winner=a.team)))
+        a.send.assert_called_once()
+        one, two = (p.send.call_args[0][0] for p in (a, b))
+        self.assertEqual(one["match_id"], two["match_id"])
+        self.assertEqual(one["team"], one["winner"])
+        self.assertEqual((one["damage_players"], one["kills_players"]), (1000, 1))
+        self.assertEqual((one["shots"], one["hits"]), (3, 2))
+        self.assertEqual(two["damage_players"], 0)
+        self.assertFalse(two["survived"])
+
+    def test_scoreboard(self):
+        bot = self.tiger(3)
+        self.s.players[3].damage_bots = 200
+        self.s.remove_player(3)
+        self.s.update_bot_states(1, {"bots": [dict(bot, fire_seq=1, damage_dealt=720)]})
+        self.assertTrue(self.s.report_bot_human_hit(1, dict(attacker_bot=bot["id"],
+            target=2, shot_seq=1, damage=750, shot_result=2)))
+        self.s.players[1].send = Mock()
+        self.assertTrue(self.s.report_battle_result(1, dict(winner=2)))
+        rows = self.s.players[1].send.call_args[0][0]["participants"]
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(rows[0]["left"])
+        self.assertEqual(rows[0]["damage"], 200)
+        self.assertIsNone(rows[0]["survived"])
+        self.assertEqual((rows[-1]["damage"], rows[-1]["kills"]), (720, 1))
+        self.assertTrue(rows[-1]["bot"])
+        for pid in (1, 2):
+            self.s.remove_player(pid)
+        self.assertFalse(self.s.left_results or self.s.bot_totals or self.s.bot_player_damage)
+
     def test_tiger_killed(self):
         bot = self.tiger(10)
         for i in (1, 2, 3):
@@ -128,6 +194,10 @@ class RoomTests(unittest.TestCase):
         self.s.tick_once(1/30)
         self.assertEqual(self.s.battle_result["winner"], 1)
         self.assertEqual(sum(self.s.tiger_damage.values()), 15000)
+        self.assertEqual(self.s.players[3].kills_bots, 1)
+        self.assertEqual(self.s.players[1].kills_bots, 0)
+        self.assertEqual(self.s.players[1].damage_bots, 5000)
+        self.assertEqual(self.s.players[3].kills_players, 0)
 
     def test_tiger_reload_handoff(self):
         bot = self.tiger()
@@ -228,6 +298,11 @@ class TcpTests(unittest.TestCase):
                     state.tick_once(1/30)
                     for _, f in clients:
                         self.assertEqual(len(receive(f, "snapshot")["players"]), count)
+                    self.assertTrue(state.report_battle_result(state.bot_authority_id, dict(winner=0)))
+                    records = [receive(f, "match_stats") for _, f in clients]
+                    self.assertEqual(len({r["match_id"] for r in records}), 1)
+                    self.assertEqual(len({r["player_id"] for r in records}), count)
+                    self.assertTrue(all(r["winner"] == 0 for r in records))
                 finally:
                     for sock, f in clients:
                         f.close()

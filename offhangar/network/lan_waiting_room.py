@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import time
 
 _active = None
@@ -143,6 +144,55 @@ def close():
 	if _active is not None:
 		_write(dict(phase='closed'))
 	_active = None
+
+
+def save_local_result(client, winner):
+	message = getattr(client, 'match_progress', None)
+	if (not message or client.phase != 'battle' or winner not in (0, 1, 2)
+			or message.get('player_id') != client.player_id or message.get('round_id') != client.round_id):
+		return
+	save_stats(dict(message, winner=winner, source='local'))
+
+
+def save_stats(message):
+	# One file per finished match. Never use a server-provided path.
+	key = message.get('match_id', '')
+	if not re.match(r'^[0-9a-f]{32}\Z', key):
+		return
+	folder = os.path.join(_root, 'lan-stats')
+	if not os.path.isdir(folder):
+		os.makedirs(folder)
+	path = os.path.join(folder, key + '.json')
+	if os.path.exists(path):
+		if message.get('source') == 'local':
+			return
+		with io.open(path, 'rb') as stream:
+			if json.loads(stream.read()).get('source') != 'local':
+				return
+	record = dict((k, message[k]) for k in (
+		'match_id', 'team', 'winner', 'mode', 'map', 'vehicle', 'damage_players',
+		'damage_bots', 'kills_players', 'kills_bots', 'shots', 'hits', 'survived'))
+	if message.get('source') == 'local':
+		record['source'] = 'local'
+	if message.get('participants'):
+		record['participants'] = message['participants']
+		record['player_id'] = message['player_id']
+	record['finished'] = int(time.time())
+	tmp = path + '.tmp'
+	with io.open(tmp, 'wb') as stream:
+		stream.write(json.dumps(record, ensure_ascii=True).encode('ascii'))
+	if os.path.exists(path) and os.name == 'nt':
+		# Python 2 on Windows lacks os.replace. Keep the old record on failure.
+		backup = path + '.previous'
+		os.rename(path, backup)
+		try:
+			os.rename(tmp, path)
+		except OSError:
+			os.rename(backup, path)
+			raise
+		os.remove(backup)
+	else:
+		os.rename(tmp, path)
 
 
 def watch_hangar():

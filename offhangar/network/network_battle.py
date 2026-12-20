@@ -21,7 +21,7 @@ from gui.mods.offhangar import vehicle_pose
 
 
 PROTOCOL_VERSION = 9
-CLIENT_BUILD = '1.8.60-lan-room-2'
+CLIENT_BUILD = '1.8.60-lan-stats-3'
 POLL_INTERVAL = 1.0 / 60.0
 INPUT_INTERVAL = 1.0 / 30.0
 BOT_STATE_INTERVAL = 1.0 / 30.0
@@ -1354,6 +1354,17 @@ class LANClient(object):
 				return
 			self.player._offhangar_network_events = message.get('events') or []
 			_handle_events(self.player, message.get('events') or [])
+		elif kind == 'match_progress' and self.phase == 'battle':
+			if message.get('player_id') == self.player_id and message.get('round_id') == self.round_id:
+				self.match_progress = message
+		elif kind == 'match_stats' and self.phase == 'battle':
+			if message.get('player_id') == self.player_id and message.get('round_id') == self.round_id:
+				try:
+					from gui.mods.offhangar.lan_waiting_room import save_stats
+					save_stats(message)
+					self.match_progress = None
+				except Exception as error:
+					LOG_ERROR('LAN statistics write failed: %s' % error)
 		elif kind == 'latency' and self.phase == 'waiting':
 			self.room_latency = message.get('samples', {})
 		elif kind == 'pong':
@@ -2299,7 +2310,7 @@ def authoritative_bot_order(player, mock):
 	return order
 
 
-def publish_authoritative_bots(player, mocks):
+def publish_authoritative_bots(player, mocks, final=False):
 	"""Send canonical bot pose, gun, shot and HP state at 30 Hz."""
 	if not network_is_authority(player):
 		return False
@@ -2310,7 +2321,7 @@ def publish_authoritative_bots(player, mocks):
 			player, '_offhangar_network_authority_handoff_pending', False)):
 		return False
 	client = (getattr(player, '_offhangar_network_client', None) if player is not None else None) or g_lan_client
-	if client is None or not client.bot_states_due():
+	if client is None or (not final and not client.bot_states_due()):
 		# Avoid walking every mock and converting every pose on render frames which
 		# the 30 Hz transport will reject anyway.
 		return False
@@ -2364,6 +2375,7 @@ def publish_authoritative_bots(player, mocks):
 				'fire_seq': int(getattr(mock, '_network_bot_fire_seq', 0) or 0),
 				'shell_index': int(getattr(mock, '_network_bot_shell_index', 0) or 0),
 				'health': max(0, int(getattr(mock, 'health', 0) or 0)),
+				'damage_dealt': int(getattr(mock, '_stats_damage_dealt', 0) or 0),
 				'killer_bot_id': int(killer_bot_id or 0),
 				'killer_kind': 'bot' if killer_bot_id else '',
 				'killer_id': int(killer_bot_id or 0),
@@ -2374,6 +2386,8 @@ def publish_authoritative_bots(player, mocks):
 			})
 		except Exception:
 			continue
+	if final and states:
+		return client._send({'type': 'bot_state', 'bots': states[:30]})
 	return client.send_bot_states(states) if states else False
 
 
@@ -2443,6 +2457,10 @@ def send_authoritative_rules(player, bases):
 def send_authoritative_result(player, winner, reason, base_team=0):
 	if not network_is_authority(player):
 		return False
+	try:
+		publish_authoritative_bots(player, _offline_mocks(), final=True)
+	except Exception as error:
+		LOG_ERROR('LAN final bot update failed: %s' % error)
 	return player._offhangar_network_client.send_battle_result(
 		winner, reason, base_team)
 
@@ -3652,6 +3670,9 @@ def _apply_bot_state(player, state, force_authority_pose=False, mock=None,
 		elected_authority = bool(getattr(
 			player, '_offhangar_network_is_authority', False))
 		authority_fast_path = is_authority and not force_authority_pose
+		if force_authority_pose and 'damage_dealt' in state:
+			mock._stats_damage_dealt = max(int(getattr(mock, '_stats_damage_dealt', 0) or 0),
+				int(state['damage_dealt']))
 		# Static A* is resolved by the Python 3 server over the shipped graph.  This
 		# short waypoint is advisory: the authority's LocalDriver still performs the
 		# exact BigWorld corridor, destructible-object, water and tank checks before

@@ -10608,6 +10608,13 @@ def _offh_build_and_schedule_battle_results(player, forced_winner=None, finish_r
 			BigWorld.callback(2.60, _push_native_battle_results_notification)
 		except Exception as _sm_e:
 			LOG_NOTE('BATTLE_RESULTS SystemMessages push err: %s' % (_sm_e,))
+		try:
+			if _network_mode_enabled():
+				from gui.mods.offhangar.network_battle import g_lan_client
+				from gui.mods.offhangar.lan_waiting_room import save_local_result
+				save_local_result(getattr(player, '_offhangar_network_client', None) or g_lan_client, winner_team)
+		except Exception as stats_error:
+			LOG_ERROR('LAN local statistics write failed: %s' % stats_error)
 		LOG_NOTE('BATTLE_RESULTS built arena=%s winner=%d player_team=%d dur=%ds dmg=%d kills=%d credits=%d xp=%d alive=%d/%d medals=%s' % (
 			mock_arena_id, winner_team, p_team, battle_duration, total_dmg_dealt, total_frags,
 			p_vdata['credits'], p_vdata['xp'], allied_alive, enemy_alive, p_vdata.get('achievements', [])))

@@ -23,6 +23,7 @@ import os
 import random
 import socket
 import socketserver
+import uuid
 import subprocess
 import sys
 import threading
@@ -36,7 +37,7 @@ from server_bot_navigation import BotPathResolver
 
 
 PROTOCOL_VERSION = 9
-CLIENT_BUILD = "1.8.60-lan-room-2"
+CLIENT_BUILD = "1.8.60-lan-stats-3"
 TICK_HZ = 30.0
 SERVER_PERF_LOG_SECONDS = 5.0
 PREBATTLE_COUNTDOWN_SECONDS = 30.0
@@ -355,6 +356,10 @@ class Player:
     fire_seq: int = 0
     shell_index: int = 0
     reported_hits: set = field(default_factory=set, repr=False)
+    damage_players: int = 0
+    damage_bots: int = 0
+    kills_players: int = 0
+    kills_bots: int = 0
     health: int = 1000
     max_health: int = 1000
     alive: bool = True
@@ -589,6 +594,9 @@ class BattleState:
         self.bot_order_wire_revision = -1
         self.bot_order_wire_body = []
         self.bot_order_wire_bytes = 0
+        self.left_results = []
+        self.bot_totals = {}
+        self.bot_player_damage = {}
         self.bot_reported_hits = set()
         self.bot_observation_stats = {1: 0, 2: 0, "accepted": 0}
         self.bot_navigation_stats = {
@@ -818,6 +826,8 @@ class BattleState:
                 return None, False
             player = self.players.pop(player_id, None)
             if player is not None:
+                if self.phase == "battle" and self.battle_result is None:
+                    self.left_results.append(self._human_result(player, left=True))
                 player.stop_sender()
                 if self.owner == player_id:
                     self.owner = min(self.players, default=None)
@@ -848,6 +858,9 @@ class BattleState:
                 self.bot_order_wire_revision = -1
                 self.bot_order_wire_body = []
                 self.bot_order_wire_bytes = 0
+                self.left_results.clear()
+                self.bot_totals.clear()
+                self.bot_player_damage.clear()
                 self.bot_reported_hits = set()
                 self.bot_observation_stats = {1: 0, 2: 0, "accepted": 0}
                 self.bot_navigation_stats = {
@@ -1044,6 +1057,8 @@ class BattleState:
                 return None, error
             connected = [p for p in self.players.values() if p.connected]
             self.phase = "battle"
+            self.match_id = uuid.uuid4().hex
+            self.next_progress = 0.0
             timing_now = time.monotonic()
             self.combat_start_at = timing_now + PREBATTLE_COUNTDOWN_SECONDS
             self.combat_end_at = self.combat_start_at + BATTLE_DURATION_SECONDS
@@ -1533,6 +1548,9 @@ class BattleState:
                         updated["fire_seq"] = previous["fire_seq"]
                     else:
                         self.tiger_shot_at = now
+                damage = min(3000000, int(_finite_float(raw.get("damage_dealt"), 0)))
+                self.bot_totals[bot_id] = max(self.bot_totals.get(bot_id, 0), damage)
+                updated["damage_dealt"] = self.bot_totals[bot_id]
                 self.bot_states[bot_id] = updated
                 accepted = True
                 if (previous is not None and
@@ -1575,8 +1593,10 @@ class BattleState:
             if self.mode == "white_tiger":
                 self.tiger_damage[player_id] = self.tiger_damage.get(player_id, 0) + applied
             state["health"] -= applied
+            attacker.damage_bots += applied
             state["alive"] = state["health"] > 0
             if not state["alive"]:
+                attacker.kills_bots += 1
                 state["killer_kind"] = "human"
                 state["killer_id"] = player_id
                 state["killer_bot_id"] = 0
@@ -1624,6 +1644,7 @@ class BattleState:
                 damage = 750
             applied = min(damage, target.health)
             critical = bool(message.get("critical", False))
+            self.bot_player_damage[bot_id] = self.bot_player_damage.get(bot_id, 0) + applied
             target.health -= applied
             target.alive = target.health > 0
             if not target.alive:
@@ -1751,6 +1772,55 @@ class BattleState:
         return {"bases": bases, "states": states,
                 "contributors": contributors}
 
+    @staticmethod
+    def _human_result(p, left=False):
+        return dict(id=p.player_id, name=p.name, vehicle=p.vehicle, team=p.team,
+                    bot=False, left=left, survived=p.alive if not left else None,
+                    damage=p.damage_players + p.damage_bots, kills=p.kills_players + p.kills_bots,
+                    killer=p.killer_id if p.killer_kind == "bot" else 0)
+
+    def _scoreboard(self):
+        people = self.left_results + [self._human_result(p) for p in self.players.values()]
+        victims = [p["killer"] for p in people]
+        victims.extend(s.get("killer_id") for s in self.bot_states.values()
+                       if not s["alive"] and s.get("killer_kind") == "bot")
+        rows = [{k: v for k, v in p.items() if k != "killer"} for p in people]
+        for bot in self.bot_manifest or self.bot_roster:
+            bid = bot["id"]
+            state = self.bot_states.get(bid, {})
+            # The simulation total already includes damage to players.
+            damage = max(self.bot_totals.get(bid, 0), self.bot_player_damage.get(bid, 0))
+            rows.append(dict(id=bid, bot=True, name=bot["name"], team=bot["team"],
+                             vehicle=bot.get("vehicle", "—"), damage=damage,
+                             kills=victims.count(bid), survived=state.get("alive"), left=False))
+        return rows
+
+    def _personal_stats(self, p, participants, winner=None):
+        return dict(type="match_progress" if winner is None else "match_stats",
+                    match_id=self.match_id, round_id=self.round_id,
+                    player_id=p.player_id, team=p.team, winner=winner,
+                    mode=self.mode, map=self.map_name, vehicle=p.vehicle,
+                    damage_players=p.damage_players, damage_bots=p.damage_bots,
+                    kills_players=p.kills_players, kills_bots=p.kills_bots,
+                    shots=p.fire_seq, hits=len({hit[-2] for hit in p.reported_hits}),
+                    survived=p.alive, participants=participants)
+
+    def _checkpoint(self, now):
+        # Keep an in-memory fallback for players who return to the hangar
+        # before the server has a winner. Refresh immediately on HP or shot changes.
+        if self.battle_result is not None:
+            return
+        board = None
+        for p in self.players.values():
+            key = (p.health, p.alive, p.fire_seq, len(p.reported_hits))
+            if now >= self.next_progress or key != getattr(p, "last_progress", None):
+                if board is None:
+                    board = self._scoreboard()
+                p.send(self._personal_stats(p, board))
+                p.last_progress = key
+        if now >= self.next_progress:
+            self.next_progress = now + 5
+
     def report_battle_result(self, player_id, message):
         with self.lock:
             if self.phase != "battle" or player_id != self.bot_authority_id or self.battle_result is not None:
@@ -1762,6 +1832,11 @@ class BattleState:
                 "reason": _safe_name(message.get("reason"), "battle finished"),
                 "base_team": base_team,
             }
+            # One reliable personal record before any result event or snapshot.
+            # Numeric round IDs restart when the host restarts the server.
+            participants = self._scoreboard()
+            for p in self.players.values():
+                p.send(self._personal_stats(p, participants, winner))
             self.pending_events.append(dict(self.battle_result, kind="battle_result"))
             return True
 
@@ -1875,7 +1950,9 @@ class BattleState:
             damage = max(0, min(int(_finite_float(message.get("damage"), 0)), 5000))
             applied_damage = min(damage, target.health)
             target.health -= applied_damage
+            attacker.damage_players += applied_damage
             if target.health == 0:
+                attacker.kills_players += 1
                 target.alive = False
                 target.killer_kind = "human"
                 target.killer_id = attacker.player_id
@@ -1931,6 +2008,7 @@ class BattleState:
                     self.report_battle_result(self.bot_authority_id, {"winner": 1, "reason": "Tiger destroyed"})
                 elif time.monotonic() >= self.combat_end_at or not any(p.alive for p in self.players.values()):
                     self.report_battle_result(self.bot_authority_id, {"winner": 2, "reason": "Tiger survived"})
+            self._checkpoint(time.monotonic())
             self.tick += 1
             stage_started = time.perf_counter()
             for player in list(self.players.values()):
