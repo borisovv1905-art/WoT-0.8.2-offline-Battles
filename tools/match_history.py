@@ -175,7 +175,7 @@ class History(QDialog):
 
     def reload(self):
         self.records, skipped = read_matches(self.game)
-        self.notice.setText(f"Пропущено файлов: {skipped}" if skipped else "Только завершённые LAN-бои")
+        self.notice.setText(f"Пропущено файлов: {skipped}" if skipped else "История LAN-боёв")
         previous = self.tank.currentData()
         self.tank.blockSignals(True)
         self.tank.clear()
@@ -220,7 +220,7 @@ class History(QDialog):
             self.graph.update()
             self.footer.setText("Каждая точка учитывает до 10 последних боёв на тот момент. Проведи мышью по графику, чтобы увидеть значения.")
             return
-        self.footer.setText("Дважды нажми на бой, чтобы открыть обе команды и MVP. Наведи курсор на строку для разбивки урона."
+        self.footer.setText("Двойной щелчок открывает подробности боя. Звёздочка означает локальный итог на момент выхода."
                             if self.tabs[0].isChecked() else "Точность учитывает выстрелы с подтверждённым попаданием.")
         if self.tabs[1].isChecked():
             headers = ["Танк", "Бои", "Победы", "Ср. урон", "Уничтожено", "Точность", "Выживаемость"]
@@ -236,7 +236,11 @@ class History(QDialog):
                 tip = (f"Урон по игрокам / ботам   {r['damage_players']} / {r['damage_bots']}"
                        f"   ·   Уничтожено   {r['kills_players']} / {r['kills_bots']}"
                        + ("   ·   Выжил" if r["survived"] else "   ·   Уничтожен"))
-                content.append(([r["date"].strftime("%d.%m.%y %H:%M"), r["result"], r["vehicle"].split(":")[-1],
+                outcome = r["result"]
+                if r.get("source") == "local":
+                    outcome += " *"
+                    tip = "Локальный итог на момент выхода. Сервер не подтвердил исход.   ·   " + tip
+                content.append(([r["date"].strftime("%d.%m.%y %H:%M"), outcome, r["vehicle"].split(":")[-1],
                                  self.maps.get(r["map"], r["map"]), TITLES[r["mode"]], number(r["damage"]),
                                  str(r["kills"]), f"{r['hits']} / {r['shots']}"], tip))
         self.table.clear()

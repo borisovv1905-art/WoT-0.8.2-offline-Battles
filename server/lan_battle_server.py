@@ -37,7 +37,7 @@ from server_bot_navigation import BotPathResolver
 
 
 PROTOCOL_VERSION = 9
-CLIENT_BUILD = "1.8.60-lan-stats-2"
+CLIENT_BUILD = "1.8.60-lan-stats-3"
 TICK_HZ = 30.0
 SERVER_PERF_LOG_SECONDS = 5.0
 PREBATTLE_COUNTDOWN_SECONDS = 30.0
@@ -1057,6 +1057,8 @@ class BattleState:
                 return None, error
             connected = [p for p in self.players.values() if p.connected]
             self.phase = "battle"
+            self.match_id = uuid.uuid4().hex
+            self.next_progress = 0.0
             timing_now = time.monotonic()
             self.combat_start_at = timing_now + PREBATTLE_COUNTDOWN_SECONDS
             self.combat_end_at = self.combat_start_at + BATTLE_DURATION_SECONDS
@@ -1793,6 +1795,32 @@ class BattleState:
                              kills=victims.count(bid), survived=state.get("alive"), left=False))
         return rows
 
+    def _personal_stats(self, p, participants, winner=None):
+        return dict(type="match_progress" if winner is None else "match_stats",
+                    match_id=self.match_id, round_id=self.round_id,
+                    player_id=p.player_id, team=p.team, winner=winner,
+                    mode=self.mode, map=self.map_name, vehicle=p.vehicle,
+                    damage_players=p.damage_players, damage_bots=p.damage_bots,
+                    kills_players=p.kills_players, kills_bots=p.kills_bots,
+                    shots=p.fire_seq, hits=len({hit[-2] for hit in p.reported_hits}),
+                    survived=p.alive, participants=participants)
+
+    def _checkpoint(self, now):
+        # Keep an in-memory fallback for players who return to the hangar
+        # before the server has a winner. Refresh immediately on HP or shot changes.
+        if self.battle_result is not None:
+            return
+        board = None
+        for p in self.players.values():
+            key = (p.health, p.alive, p.fire_seq, len(p.reported_hits))
+            if now >= self.next_progress or key != getattr(p, "last_progress", None):
+                if board is None:
+                    board = self._scoreboard()
+                p.send(self._personal_stats(p, board))
+                p.last_progress = key
+        if now >= self.next_progress:
+            self.next_progress = now + 5
+
     def report_battle_result(self, player_id, message):
         with self.lock:
             if self.phase != "battle" or player_id != self.bot_authority_id or self.battle_result is not None:
@@ -1806,16 +1834,9 @@ class BattleState:
             }
             # One reliable personal record before any result event or snapshot.
             # Numeric round IDs restart when the host restarts the server.
-            match_id = uuid.uuid4().hex
             participants = self._scoreboard()
             for p in self.players.values():
-                p.send(dict(type="match_stats", match_id=match_id, round_id=self.round_id,
-                            player_id=p.player_id, team=p.team, winner=winner,
-                            mode=self.mode, map=self.map_name, vehicle=p.vehicle,
-                            damage_players=p.damage_players, damage_bots=p.damage_bots,
-                            kills_players=p.kills_players, kills_bots=p.kills_bots,
-                            shots=p.fire_seq, hits=len({hit[-2] for hit in p.reported_hits}),
-                            survived=p.alive, participants=participants))
+                p.send(self._personal_stats(p, participants, winner))
             self.pending_events.append(dict(self.battle_result, kind="battle_result"))
             return True
 
@@ -1987,6 +2008,7 @@ class BattleState:
                     self.report_battle_result(self.bot_authority_id, {"winner": 1, "reason": "Tiger destroyed"})
                 elif time.monotonic() >= self.combat_end_at or not any(p.alive for p in self.players.values()):
                     self.report_battle_result(self.bot_authority_id, {"winner": 2, "reason": "Tiger survived"})
+            self._checkpoint(time.monotonic())
             self.tick += 1
             stage_started = time.perf_counter()
             for player in list(self.players.values()):

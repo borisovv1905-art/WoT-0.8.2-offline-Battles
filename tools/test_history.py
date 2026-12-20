@@ -30,6 +30,27 @@ class HistoryTests(unittest.TestCase):
                            vehicle="ussr:MS-1", damage_players=40, damage_bots=100,
                            kills_players=1, kills_bots=1, shots=1, hits=1, survived=True)
 
+    def test_early_hangar_result(self):
+        from types import SimpleNamespace
+        progress = dict(self.record, player_id=1, round_id=3, winner=None, survived=False,
+                        vehicle="ussr:Object252", map="06_ensk", shots=9, hits=9,
+                        damage_players=0, damage_bots=2670, kills_players=0, kills_bots=1)
+        client = SimpleNamespace(player_id=1, round_id=2, phase="battle", match_progress=progress)
+        self.bridge.save_local_result(client, 2)
+        self.assertFalse(self.folder.exists())
+        client.round_id = 3
+        self.bridge.save_local_result(client, 2)
+        self.bridge.save_local_result(client, 2)
+        records, skipped = read_matches(self.game)
+        self.assertEqual((len(records), skipped), (1, 0))
+        self.assertEqual((records[0]["damage"], records[0]["source"]), (2670, "local"))
+        self.bridge.save_stats(dict(progress, winner=1))
+        self.bridge.save_local_result(client, 2)
+        records, _ = read_matches(self.game)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["winner"], 1)
+        self.assertNotIn("source", records[0])
+
     def test_unique_local_records(self):
         save = self.bridge.save_stats
         save(dict(self.record, match_id="../../outside"))

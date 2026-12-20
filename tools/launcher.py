@@ -543,10 +543,11 @@ class Launcher(QWidget):
     def prepare_game(self, folder, host):
         client = Path(deploy.check_game(str(folder)))
         saved, enabled = lan.saved_host(folder)
-        required = [lan.CLIENT, lan.CLIENT.with_name("lan_waiting_room.py")]
+        required = ("network/network_battle.py", "network/lan_waiting_room.py", "offline_battle.py")
         if not enabled or saved != host or any(
-                not deploy.same_content(str(src), str(client / "gui/mods/offhangar/network" / src.name))
-                for src in required):
+                not deploy.same_content(str(lan.CLIENT.parents[1] / rel),
+                                        str(client / "gui/mods/offhangar" / rel))
+                for rel in required):
             self.setup(play=True)
         else:
             self.launch_game(folder)

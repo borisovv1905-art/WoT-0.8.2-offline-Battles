@@ -118,6 +118,29 @@ class RoomTests(unittest.TestCase):
         self.assertEqual(len(data["bots"]), 10)
         self.assertEqual({p["vehicle"] for p in data["players"]}, {"ussr:MS-1"})
 
+    def test_checkpoint_before_early_exit(self):
+        self.join(2)
+        self.ready()
+        self.s.request_start(1)
+        a, b = self.s.players.values()
+        b.send = Mock()
+        self.s._checkpoint(1)
+        self.s._checkpoint(2)
+        b.send.assert_called_once()
+        self.s.update_input(1, dict(fire_seq=1))
+        self.assertTrue(self.s.report_hit(1, dict(target=2, shot_seq=1, damage=1000)))
+        self.s._checkpoint(3)
+        checkpoint = b.send.call_args[0][0]
+        self.assertEqual(checkpoint["type"], "match_progress")
+        self.assertIsNone(checkpoint["winner"])
+        self.assertFalse(checkpoint["survived"])
+        self.assertEqual(checkpoint["participants"][0]["damage"], 1000)
+        self.assertTrue(self.s.report_battle_result(1, dict(winner=a.team)))
+        self.s._checkpoint(10)
+        final = b.send.call_args[0][0]
+        self.assertEqual(final["type"], "match_stats")
+        self.assertEqual(final["match_id"], checkpoint["match_id"])
+
     def test_personal_stats(self):
         self.join(2)
         self.ready()

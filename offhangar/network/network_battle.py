@@ -21,7 +21,7 @@ from gui.mods.offhangar import vehicle_pose
 
 
 PROTOCOL_VERSION = 9
-CLIENT_BUILD = '1.8.60-lan-stats-2'
+CLIENT_BUILD = '1.8.60-lan-stats-3'
 POLL_INTERVAL = 1.0 / 60.0
 INPUT_INTERVAL = 1.0 / 30.0
 BOT_STATE_INTERVAL = 1.0 / 30.0
@@ -1354,11 +1354,15 @@ class LANClient(object):
 				return
 			self.player._offhangar_network_events = message.get('events') or []
 			_handle_events(self.player, message.get('events') or [])
+		elif kind == 'match_progress' and self.phase == 'battle':
+			if message.get('player_id') == self.player_id and message.get('round_id') == self.round_id:
+				self.match_progress = message
 		elif kind == 'match_stats' and self.phase == 'battle':
 			if message.get('player_id') == self.player_id and message.get('round_id') == self.round_id:
 				try:
 					from gui.mods.offhangar.lan_waiting_room import save_stats
 					save_stats(message)
+					self.match_progress = None
 				except Exception as error:
 					LOG_ERROR('LAN statistics write failed: %s' % error)
 		elif kind == 'latency' and self.phase == 'waiting':

@@ -42,7 +42,7 @@ def career(rows):
     return dict(damage=max((r["damage"] for r in rows), default=0),
                 kills=max((r["kills"] for r in rows), default=0), streak=best,
                 favorite=counts.most_common(1)[0][0].split(":")[-1] if counts else "—",
-                mvp=sum(any(p["id"] == r["player_id"] for p in leaders(participants(r))) for r in rows))
+                mvp=sum(any(p["id"] == r["player_id"] for p in leaders(participants(r))) for r in rows if r.get("source") != "local"))
 
 
 def achievements(rows, info):
@@ -247,12 +247,14 @@ class BattleDetails(QDialog):
         self.resize(min(parent.width(), 930), min(590, 188 + 33 * len(participants(record))))
         layout = QVBoxLayout(self)
         layout.addWidget(text_label(f"{record['result']}   /   {map_name}   ·   {record['date']:%d.%m.%Y %H:%M}", "title"))
+        if record.get("source") == "local":
+            layout.addWidget(text_label("Локальный итог при выходе в ангар. Сервер не подтвердил победителя.", "tag"))
         players = participants(record)
         if not players:
             layout.addWidget(text_label("Состав команд не записан. Доступен личный результат."))
             players = [dict(id=0, name="Вы", bot=False, team=record["team"], vehicle=record["vehicle"],
                             damage=record["damage"], kills=record["kills"], survived=record["survived"], left=False)]
-        else:
+        elif record.get("source") != "local":
             winners = leaders(players)
             layout.addWidget(text_label("MVP   ·   " + (", ".join(p["name"] for p in winners) or "Нет лидера по урону"), "tag"))
         table = self.table = QTableWidget(len(players), 6)
