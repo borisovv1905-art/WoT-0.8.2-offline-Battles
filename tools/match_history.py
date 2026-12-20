@@ -1,4 +1,4 @@
-"""Local match records for one installation. Contains no server addresses or player names."""
+"""Local match records for one installation. Team results stay on the local computer."""
 from collections import defaultdict
 from datetime import datetime, timedelta
 import json
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 from lan_support import MODES
+from career import BattleDetails, Graph, Profile, trend
 
 TITLES = {value: key for key, value in MODES.items()}
 
@@ -20,7 +21,7 @@ def read_matches(game):
     folder = game / "offhangar_user/lan-stats"
     for path in folder.glob("*.json"):
         try:
-            if path.stat().st_size > 16384:
+            if path.stat().st_size > 65536:
                 raise ValueError
             r = json.loads(path.read_bytes())
             if (not isinstance(r, dict) or not re.fullmatch("[0-9a-f]{32}", path.stem)
@@ -72,7 +73,7 @@ class History(QDialog):
         self.game, self.maps = game, maps
         self.setObjectName("root")
         self.setWindowTitle("WoT Classic LAN   /   Личная статистика")
-        self.resize(min(1020, self.screen().availableGeometry().width()-30), 570)
+        self.resize(min(1020, self.screen().availableGeometry().width()-30), min(660, self.screen().availableGeometry().height()-50))
         self.setStyleSheet("""
             QDialog#root {background:#101518}
             QTableWidget {background:#151d21; alternate-background-color:#192227;
@@ -123,7 +124,7 @@ class History(QDialog):
         tabs = QHBoxLayout()
         layout.addLayout(tabs)
         self.tabs = []
-        for i, title in enumerate(("История боёв", "По танкам")):
+        for i, title in enumerate(("История боёв", "По танкам", "Прогресс", "Профиль и награды")):
             button = QPushButton(title)
             button.setCheckable(True)
             button.clicked.connect(lambda checked, index=i: self.select(index))
@@ -134,7 +135,12 @@ class History(QDialog):
         self.notice = QLabel()
         self.notice.setObjectName("sub")
         tabs.addWidget(self.notice)
+        self.graph = Graph()
+        self.profile = Profile(game)
+        layout.addWidget(self.graph, 1)
+        layout.addWidget(self.profile, 1)
         self.table = QTableWidget()
+        self.table.cellDoubleClicked.connect(self.show_battle)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -146,11 +152,21 @@ class History(QDialog):
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setWordWrap(True)
         layout.addWidget(self.empty, 1)
-        footer = QLabel("Точность — доля выстрелов с подтверждённым попаданием. Наведи курсор на строку для подробностей.")
+        footer = self.footer = QLabel("Точность — доля выстрелов с подтверждённым попаданием. Наведи курсор на строку для подробностей.")
         footer.setWordWrap(True)
         footer.setObjectName("sub")
         layout.addWidget(footer)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
         self.reload()
+
+    def show_battle(self, index, column=0):
+        if not self.tabs[0].isChecked() or not 0 <= index < len(self.rows):
+            return
+        record = self.rows[index]
+        dialog = BattleDetails(self, record, self.maps.get(record["map"], record["map"]))
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.open()
 
     def select(self, index):
         for i, tab in enumerate(self.tabs):
@@ -176,14 +192,36 @@ class History(QDialog):
         mode, tank = self.mode.currentData(), self.tank.currentData()
         rows = [r for r in self.records if (not since or r["date"].date() >= since)
                 and (not mode or mode == r["mode"]) and (not tank or tank == r["vehicle"])]
+        profile = self.tabs[3].isChecked()
+        graph = self.tabs[2].isChecked()
+        for combo in (self.period, self.mode, self.tank):
+            combo.setVisible(not profile)
+        if profile:
+            rows = self.records
+        self.rows = rows
+        self.graph.setVisible(graph and bool(rows))
+        self.profile.setVisible(profile)
         totals, detail = summary(rows)
         for label, value in zip(self.metrics, totals):
             label.setText(value)
         self.details.setText(detail)
         self.empty.setText("Нет боёв с такими фильтрами." if self.records else
                            "Здесь появится результат первого завершённого боя на новой сборке.")
-        self.empty.setVisible(not rows)
-        self.table.setVisible(bool(rows))
+        self.empty.setVisible(not rows and not profile)
+        self.table.setVisible(bool(rows) and not graph and not profile)
+        if profile:
+            self.profile.render_rows(rows)
+            self.footer.setText("За всё время. Ник и аватар хранятся на этом ПК. Нажми на фото, чтобы заменить его.")
+            return
+        if graph:
+            self.graph.points = trend(rows)
+            self.graph.dates = [r["date"].strftime("%d.%m.%Y %H:%M") for r in reversed(rows)]
+            self.graph.cursor_index = None
+            self.graph.update()
+            self.footer.setText("Каждая точка учитывает до 10 последних боёв на тот момент. Проведи мышью по графику, чтобы увидеть значения.")
+            return
+        self.footer.setText("Дважды нажми на бой, чтобы открыть обе команды и MVP. Наведи курсор на строку для разбивки урона."
+                            if self.tabs[0].isChecked() else "Точность учитывает выстрелы с подтверждённым попаданием.")
         if self.tabs[1].isChecked():
             headers = ["Танк", "Бои", "Победы", "Ср. урон", "Уничтожено", "Точность", "Выживаемость"]
             groups = defaultdict(list)

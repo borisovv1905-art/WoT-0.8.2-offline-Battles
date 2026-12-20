@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import launcher as ui
+from career import BattleDetails, career, leaders, participants, trend, achievements
 from match_history import read_matches, summary, History
 
 
@@ -50,6 +51,58 @@ class HistoryTests(unittest.TestCase):
         records, _ = read_matches(self.game)
         self.assertEqual(summary(records)[0], ("2", "50,0%", "140", "4", "30,0%", "50,0%"))
         self.assertIn("Ничья", {r["result"] for r in records})
+
+    def test_scoreboard_and_mvp(self):
+        player = dict(id=1, name="Tank", vehicle="ussr:MS-1", damage=140,
+                      kills=2, team=2, bot=False, survived=True, left=False)
+        rival = dict(player, id=2, team=1, name="Other")
+        bot = dict(rival, bot=True, damage=5000)
+        rows = [player, rival, bot, dict(player, left=True, damage=9999, id=3)]
+        self.assertEqual(leaders(rows), [player, rival])
+        self.assertEqual(leaders([dict(player, damage=0)]), [])
+        self.assertEqual(leaders([player, dict(rival, kills=1)]), [player])
+        self.bridge.save_stats(dict(self.record, player_id=1, participants=rows))
+        dialog = History(None, self.game, ui.MAP_NAMES)
+        self.addCleanup(dialog.close)
+        r = dialog.records[0]
+        self.assertEqual(career([r])["mvp"], 1)
+        self.assertEqual(participants(dict(r, player_id=[])), [])
+        self.assertEqual(participants(dict(r, participants=rows + [player])), [])
+        view = BattleDetails(dialog, r, "Карта")
+        self.assertEqual(view.table.rowCount(), 4)
+        self.assertEqual(BattleDetails(dialog, dict(r, participants=[]), "Карта").table.rowCount(), 1)
+
+    def test_trends_and_medals(self):
+        row = dict(self.record, damage=3000, kills=3, mode="white_tiger")
+        rows = [row]*3 + [dict(row, winner=0)] + [row]*7
+        info = career(rows)
+        self.assertEqual(info["streak"], 7)
+        self.assertEqual(info["favorite"], "MS-1")
+        self.assertEqual(sum(a[2] for a in achievements(rows, info)), 5)
+        self.assertEqual(trend(rows)[-1], (3000, 100, 90))
+        self.assertEqual(trend([dict(row, shots=0, hits=0)])[0][1], None)
+        self.assertEqual(trend([dict(row, hits=0, shots=9), row])[-1][1], 10)
+
+    def test_profile_and_graph(self):
+        dialog = History(None, self.game, ui.MAP_NAMES)
+        self.addCleanup(dialog.close)
+        dialog.select(3)
+        profile = dialog.profile
+        profile.name.setText("Танкист")
+        profile.save()
+        image = ui.QPixmap(48, 32)
+        image.fill(ui.QColor("red"))
+        path = str(self.game / "test.png")
+        self.assertTrue(image.save(path))
+        self.assertTrue(profile.set_image(path))
+        self.assertEqual(ui.QPixmap(str(profile.picture)).width(), 192)
+        self.bridge.save_stats(self.record)
+        second = History(None, self.game, ui.MAP_NAMES)
+        self.addCleanup(second.close)
+        self.assertEqual(second.profile.name.text(), "Танкист")
+        second.select(2)
+        self.assertEqual(second.graph.points, [(140, 100, 100)])
+        self.assertFalse(second.graph.grab().isNull())
 
     def test_filters_and_reload(self):
         dialog = History(None, self.game, ui.MAP_NAMES)
