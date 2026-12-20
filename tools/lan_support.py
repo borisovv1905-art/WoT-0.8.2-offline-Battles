@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 
 import deploy
 
@@ -86,12 +87,20 @@ def route(host):
         return ""
 
 
-def probe(host, port=PORT):
+def installed_version(game):
+    path = game / deploy.CLIENT_SUBDIR / "gui/mods/offhangar/network/network_battle.py"
+    try:
+        return version(path)[1]
+    except (OSError, ValueError):
+        return "не определена"
+
+
+def server_status(host, port=PORT, timeout=2):
     if not host or ":" in host or any(c.isspace() for c in host):
         raise ValueError("Укажите IPv4 или имя сервера без порта")
     started = time.monotonic()
     try:
-        with socket.create_connection((host, port), timeout=2) as conn:
+        with socket.create_connection((host, port), timeout=timeout) as conn:
             elapsed = round((time.monotonic() - started) * 1000)
             conn.sendall(b'{"type":"status"}\n')
             with conn.makefile("rb") as stream:
@@ -99,30 +108,115 @@ def probe(host, port=PORT):
     except socket.gaierror:
         raise ValueError("Не удалось найти сервер. Проверьте адрес.")
     except TimeoutError:
-        interface = route(host)
+        interface = route(host) if timeout >= 2 else ""
         detail = f" Маршрут Windows через {interface}." if interface else ""
         raise ValueError(f"Нет ответа от {host}:{port}.{detail} Проверьте VPN и порт.")
     except ConnectionRefusedError:
-        raise ValueError(f"Нет сервера на {host}:{port}. Проверьте запуск у хоста.")
+        raise ConnectionRefusedError(f"Нет сервера на {host}:{port}. Проверьте запуск у хоста.")
     except (ValueError, ConnectionResetError):
         raise ValueError("Порт доступен, но сервер не распознан. Проверьте версию.")
     if not isinstance(reply, dict) or reply.get("type") != "status":
         raise ValueError("TCP доступен. Для проверки сборки обновите сервер из проекта.")
-    if (reply.get("protocol"), reply.get("client_build")) != version(CLIENT):
-        raise ValueError("Разные версии клиента и сервера. Обновите сборку на обоих ПК.")
+    if (not isinstance(reply.get("client_build"), str) or type(reply.get("protocol")) is not int
+            or type(reply.get("players")) is not int or reply.get("phase") not in ("waiting", "battle")):
+        raise ValueError(f"Неполный ответ от {host}:{port}. Проверьте сборку сервера.")
     return elapsed, reply
 
 
-def start_server(address):
+def compatible(reply):
+    protocol, build = version(CLIENT)
+    if (reply["protocol"], reply["client_build"]) != (protocol, build):
+        raise ValueError(f"Сервер {reply['client_build']} (протокол {reply['protocol']}), "
+                         f"сборка лаунчера {build} ({protocol}). Обновите сборку или остановите старый сервер.")
+
+
+def probe(host, port=PORT):
+    result = server_status(host, port)
+    compatible(result[1])
+    return result
+
+
+def port_available(address, port=PORT):
+    # Only called for local IPv4 interfaces. A failed Windows TCP connection
+    # may take over a second even when there is no listener.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if os.name == "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((address, port))
+        except OSError:
+            return False
+        return True
+
+
+def existing_server(address, port=PORT):
+    if port_available(address, port):
+        return None
+    try:
+        return server_status(address, port, timeout=1.5)[1]
+    except ConnectionRefusedError:
+        return None
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Адрес {address}:{port} занят или недоступен. {error}") from error
+
+
+def stop_server(process):
+    if process.stdin and not process.stdin.closed:
+        process.stdin.close()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=3)
+
+
+class ServerAlreadyRunning(ValueError):
+    def __init__(self, address, port, status):
+        self.status = status
+        super().__init__(f"На {address}:{port} уже работает сервер {status['client_build']}.")
+
+
+def start_server(address, port=PORT):
     ip = ipaddress.IPv4Address(address)
     if ip.is_unspecified or ip.is_multicast:
         raise ValueError("Выберите адрес сетевого интерфейса")
+    existing = existing_server(str(ip), port)
+    if existing:
+        raise ServerAlreadyRunning(ip, port, existing)
     log = ROOT / "server/launcher.log"
+    # Bypass the Windows venv redirector so the handle belongs to the server.
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    instance = uuid.uuid4().hex
     with log.open("ab") as stream:
-        return subprocess.Popen([sys.executable, "-u", "lan_battle_server.py",
-                                 "--host", str(ip), "--no-firewall"],
-                                cwd=ROOT / "server", stdout=stream, stderr=subprocess.STDOUT,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        process = subprocess.Popen([python, "-u", "lan_battle_server.py", "--host", str(ip),
+                                    "--port", str(port), "--no-firewall", "--managed"],
+                                   cwd=ROOT / "server", stdin=subprocess.PIPE, stdout=stream,
+                                   stderr=subprocess.STDOUT, env=dict(os.environ, WOT_LAN_INSTANCE=instance),
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                if process.returncode == 98:
+                    raise ValueError(f"Адрес {ip}:{port} занят или зарезервирован. Проверьте другое окно лаунчера.")
+                raise ValueError(f"Сервер завершился с кодом {process.returncode}. См. server/launcher.log")
+            try:
+                latency, status = server_status(str(ip), port, timeout=1.5)
+            except ConnectionRefusedError:
+                time.sleep(0.1)
+                continue
+            except ValueError as error:
+                raise ValueError(f"Порт {port} занят или не отвечает. {error}") from error
+            if status.get("instance") != instance:
+                raise ServerAlreadyRunning(ip, port, status)
+            compatible(status)
+            return process, latency, status
+        raise ValueError("Сервер не ответил за 10 секунд. См. server/launcher.log")
+    except BaseException:
+        stop_server(process)
+        raise
 
 
 def read_room(game):

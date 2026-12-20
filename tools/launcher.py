@@ -222,6 +222,8 @@ class Launcher(QWidget):
         self.settings = QSettings("WoTClassicLAN", "Launcher")
         self.room = {}
         self.server = None
+        self.changing_server = False
+        self.server_build = "—"
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.job = None
         self.dirty = False
@@ -268,9 +270,17 @@ class Launcher(QWidget):
         line.addWidget(self.address, 1)
         line.addWidget(button("Копировать", self.copy_address))
         self.serve = button("Запустить сервер", self.toggle_server)
-        left.addWidget(self.serve)
-        left.addWidget(button("Проверить TCP и версию", self.check))
-        left.addSpacing(10)
+        service = row(left)
+        service.addWidget(self.serve)
+        self.restart = button("Перезапустить", self.restart_server)
+        self.restart.hide()
+        service.addWidget(self.restart)
+        self.verify = button("Проверить TCP и версию", self.check)
+        left.addWidget(self.verify)
+        self.versions = label("")
+        self.versions.setWordWrap(True)
+        self.versions.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        left.addWidget(self.versions)
         left.addWidget(label("Клиент игры", "title"))
         self.game = QLineEdit(lan.locate())
         self.game.setReadOnly(True)
@@ -348,6 +358,9 @@ class Launcher(QWidget):
             widget.setMinimumHeight(30)
             actions.addWidget(widget, 1)
 
+        self.discovery = QTimer(self)
+        self.discovery.setSingleShot(True)
+        self.discovery.timeout.connect(self.discover)
         self.role.currentIndexChanged.connect(self.choose_role)
         self.address.currentTextChanged.connect(self.address_changed)
         self.load_game()
@@ -430,6 +443,7 @@ class Launcher(QWidget):
         self.connection.setText("Сервер не проверен")
         self.room = {}
         self.render({})
+        self.address_changed()
 
     def choose_address(self):
         if self.network.currentIndex() < 0:
@@ -454,8 +468,41 @@ class Launcher(QWidget):
         if self.room.get("phase") in (None, "closed", "hangar"):
             self.render(self.room)
 
+    def update_versions(self, server=None):
+        if server is not None:
+            self.server_build = server
+        self.versions.setText(f"Клиент   {lan.installed_version(self.folder())}\nСервер   {self.server_build}")
+        self.versions.setToolTip(f"Сборка лаунчера   {lan.version(lan.CLIENT)[1]}")
+
     def address_changed(self):
         self.connection.setText("Сервер не проверен")
+        self.update_versions("—")
+        self.discovery.start(300)
+
+    def discover(self):
+        host = self.network.currentData()
+        if (not host or self.role.currentIndex() or self.server or self.job
+                or host != self.host() or lan.port_available(host)):
+            return
+
+        def found(status):
+            if not status or self.host() != host or self.role.currentIndex():
+                return
+            self.show_existing(status)
+
+        self.background(lambda: lan.existing_server(host), found, "Проверяю занятый порт…")
+
+    def show_existing(self, status):
+        self.update_versions(status["client_build"])
+        lan.compatible(status)
+        self.connection.setText("Сервер уже доступен")
+        if status["phase"] == "battle":
+            self.note.setText("Бой уже идёт. Дождитесь окончания матча.")
+        elif lan.installed_version(self.folder()) != status["client_build"]:
+            self.connected_note(status)
+        else:
+            self.note.setText("Нажмите «Запустить игру». Сервер запущен вне этого окна, "
+                              "повторный запуск не нужен.")
 
     def copy_address(self):
         QApplication.clipboard().setText(self.host())
@@ -484,6 +531,8 @@ class Launcher(QWidget):
                 self.note.setText("Адрес изменился. Повторите проверку.")
                 return
             latency, status = result
+            self.update_versions(status["client_build"])
+            lan.compatible(status)
             self.connection.setText(f"●   Сервер доступен    ·    TCP {latency} мс    ·    Протокол {status['protocol']}")
             history = self.settings.value("history", [], type=list)
             self.settings.setValue("history", [host] + [x for x in history if x != host][:5])
@@ -492,35 +541,80 @@ class Launcher(QWidget):
             if status["phase"] == "battle":
                 self.note.setText("Бой уже идёт. Дождитесь возврата игроков в ангар.")
                 return
-            self.note.setText(f"Версия совпадает. Игроков на сервере: {status['players']}.")
+            self.connected_note(status)
             if play:
                 self.prepare_game(folder, host)
 
-        self.background(lambda: lan.probe(host), connected, "Проверяю подключение и версию…")
+        self.background(lambda: lan.server_status(host), connected, "Проверяю подключение и версию…")
 
-    def toggle_server(self):
+    def connected_note(self, status):
+        if lan.installed_version(self.folder()) != status["client_build"]:
+            self.note.setText("Сервер доступен. Закройте игру и нажмите «Установить / обновить LAN».")
+        else:
+            self.note.setText(f"Версии совпадают. Игроков на сервере: {status['players']}.")
+
+    def server_controls(self):
+        active = self.server is not None
+        self.serve.setText("Остановить" if active else "Запустить сервер")
+        self.restart.setVisible(active)
+        self.serve.setEnabled(not self.changing_server)
+        self.restart.setEnabled(not self.changing_server)
+        self.verify.setEnabled(not self.changing_server)
+        self.network.setEnabled(not active and not self.changing_server)
+        self.role.setEnabled(not active and not self.changing_server)
+        self.browse_button.setEnabled(not active and not self.job)
+
+    def restart_server(self):
         if self.server:
-            if QMessageBox.question(self, "Завершить сервер?", "Все игроки отключатся. Остановить сервер?") == QMessageBox.Yes:
-                self.server.terminate()
-                self.server.wait(timeout=3)
-                self.stopped = True
+            self.toggle_server(restart=True)
+
+    def toggle_server(self, checked=False, *, restart=False, closing=False):
+        if self.job or self.changing_server:
+            self.note.setText("Дождитесь окончания текущей операции.")
             return
-        if self.job:
-            return
+        old = self.server
         host = self.network.currentData()
-        try:
-            self.address.setCurrentText(host)
-            self.server = lan.start_server(host)
-            self.stopped = False
-            self.browse_button.setEnabled(False)
-        except (ValueError, OSError) as error:
-            self.note.setText(str(error))
+        if old:
+            title = "Перезапустить сервер?" if restart else "Остановить сервер?"
+            if QMessageBox.question(self, title, f"{title} Все игроки отключатся.",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        elif not host:
+            self.note.setText("Выберите адрес сервера.")
             return
-        self.serve.setText("Остановить сервер")
-        self.network.setEnabled(False)
-        self.role.setEnabled(False)
-        self.note.setText("Запускаю сервер…")
-        QTimer.singleShot(1200, lambda: self.check() if self.server else None)
+
+        def change():
+            if old:
+                lan.stop_server(old)
+                if not restart:
+                    return None
+            try:
+                return lan.start_server(host)
+            except lan.ServerAlreadyRunning as existing:
+                return None, 0, existing.status
+
+        def finished(result):
+            self.server = result[0] if result else None
+            if result and self.server is None:
+                self.show_existing(result[2])
+            elif result:
+                _, latency, status = result
+                self.update_versions(status["client_build"])
+                self.connection.setText(f"●   Сервер доступен    ·    TCP {latency} мс    ·    Протокол {status['protocol']}")
+                self.connected_note(status)
+            else:
+                self.update_versions("—")
+                self.connection.setText("Сервер остановлен")
+                self.note.setText("Сервер остановлен.")
+                if closing:
+                    QTimer.singleShot(0, self.close)
+
+        self.discovery.stop()
+        self.changing_server = True
+        message = "Перезапускаю сервер…" if restart else "Останавливаю сервер…" if old else "Запускаю сервер…"
+        self.connection.setText(message)
+        self.background(change, finished, message)
+        self.server_controls()
 
     def setup(self, play=False):
         folder, host = self.folder(), self.host()
@@ -531,6 +625,7 @@ class Launcher(QWidget):
             return
 
         def installed(backup):
+            self.update_versions()
             self.note.setText(f"Установлено. Настройки сохранены в backups/{backup.name}.")
             if play and folder == self.folder() and host == self.host():
                 self.launch_game(folder)
@@ -732,20 +827,26 @@ class Launcher(QWidget):
         if self.job and self.job[0].done():
             task, callback = self.job
             self.job = None
-            self.browse_button.setEnabled(self.server is None)
+            changing = self.changing_server
+            self.changing_server = False
             try:
                 callback(task.result())
             except (Exception, SystemExit) as error:
-                self.connection.setText("Проверьте настройки")
+                if changing and self.server and self.server.poll() is not None:
+                    self.server = None
+                if changing and task.exception() is not None:
+                    self.update_versions("—")
+                self.connection.setText("Ошибка управления сервером" if changing and task.exception() else "Проверьте настройки")
                 self.note.setText(str(error))
-        if self.server and self.server.poll() is not None:
-            self.browse_button.setEnabled(self.job is None)
+            self.server_controls()
+        if not self.changing_server and self.server and self.server.poll() is not None:
+            code = self.server.returncode
+            lan.stop_server(self.server)
             self.server = None
-            self.network.setEnabled(True)
-            self.role.setEnabled(True)
-            self.serve.setText("Запустить сервер")
+            self.server_controls()
+            self.update_versions("—")
             self.connection.setText("Сервер остановлен")
-            self.note.setText("Сервер остановлен." if self.stopped else "Ошибка запуска. Проверьте, свободен ли порт 28782. См. server/launcher.log")
+            self.note.setText(f"Сервер завершился с кодом {code}. См. server/launcher.log")
         if self.dragging:
             return
         data = lan.read_room(self.folder())
@@ -763,10 +864,9 @@ class Launcher(QWidget):
             event.ignore()
             return
         if self.server:
-            self.toggle_server()
-            if self.server.poll() is None:
-                event.ignore()
-                return
+            event.ignore()
+            self.toggle_server(closing=True)
+            return
         self.pool.shutdown(wait=False)
         event.accept()
 

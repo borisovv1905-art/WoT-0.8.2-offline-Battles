@@ -1,10 +1,21 @@
 # Публикация изменений в форке
 
-**Первая публикация уже выполнена.** [PR №1](https://github.com/borisovv1905-art/WoT-0.8.2-offline-Battles/pull/1) содержит LAN-версию. Для игры используй [инструкцию из main](https://github.com/borisovv1905-art/WoT-0.8.2-offline-Battles/blob/main/PLAY_TOGETHER.md). Ниже сохранены команды первой публикации. Повторять их для игры не нужно.
+## Управление сервером · fix/server-lifecycle
 
-Команды для PowerShell из папки проекта. При первом запуске можно открыть GitHub Desktop, выбрать форк и открыть терминал репозитория. Результат — отдельная ветка на GitHub. Основная ветка main остаётся на прежней версии.
+Команды для CMD из папки проекта. Перед коммитом проверь список изменений.
 
-## Статистика · feature/statistics
+~~~cmd
+git status -sb
+git add PLAN.md PLAY_TOGETHER.md PUBLISH.md server/lan_battle_server.py server/test_lan.py tools/lan_support.py tools/launcher.py tools/test_launcher.py
+git diff --cached --check
+git diff --cached --stat
+git commit -m "Исправить остановку и перезапуск LAN-сервера и исключить конфликт на порту"
+git push -u origin fix/server-lifecycle
+~~~
+
+После push сообщи о публикации ветки. Codex создаст PR в main форка и проверит возможность слияния. Следующие разделы описывают уже опубликованные этапы.
+
+## Статистика · feature/statistics (архив)
 
 Для проверки вдвоём можно собрать архив текущей ветки локально. Оба игрока должны обновить LAN при закрытой игре.
 

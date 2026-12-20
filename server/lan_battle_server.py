@@ -2337,7 +2337,7 @@ class ClientHandler(socketserver.BaseRequestHandler):
                 with server.state.lock:
                     status = {"type": "status", "protocol": PROTOCOL_VERSION,
                               "client_build": CLIENT_BUILD, "phase": server.state.phase,
-                              "players": len(server.state.players)}
+                              "players": len(server.state.players), "instance": getattr(server, "instance", None)}
                 self._send_raw(conn, status)
                 return
             if (not isinstance(hello, dict) or hello.get("type") != "hello" or
@@ -2549,14 +2549,28 @@ class ClientHandler(socketserver.BaseRequestHandler):
 
 
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR permits two live listeners on the same endpoint.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     daemon_threads = True
 
 
-def run_server(host, port, map_name, max_players):
+def run_server(host, port, map_name, max_players, managed=False):
     state = BattleState(map_name=map_name, max_players=max_players)
-    tcp_server = ThreadedTCPServer((host, port), ClientHandler)
-    tcp_server.game_server = type("GameServer", (), {"state": state})()
+    try:
+        tcp_server = ThreadedTCPServer((host, port), ClientHandler)
+    except OSError as error:
+        import errno
+        if error.errno in (errno.EADDRINUSE, errno.EACCES) or getattr(error, "winerror", 0) in (10048, 10013):
+            _server_log("Cannot bind %s:%d: address in use or reserved" % (host, port))
+            raise SystemExit(98)
+        raise
+    tcp_server.game_server = type("GameServer", (), {"state": state, "instance": os.environ.get("WOT_LAN_INSTANCE") if managed else None})()
 
     def tick_loop():
         interval = 1.0 / TICK_HZ
@@ -2664,8 +2678,16 @@ def run_server(host, port, map_name, max_players):
     _server_log("LAN battle server listening on %s:%d (map=%s, max_players=%d, protocol=%d, build=%s)" % (
         host, port, state.map_name, max_players, PROTOCOL_VERSION, CLIENT_BUILD))
     _server_log("Ready: clients click Battle! to join, choose a map, then click START BATTLE")
+    if managed:
+        def monitor_launcher():
+            # Only the launching process owns the write end. EOF also covers a crash.
+            try:
+                os.read(0, 1)
+            finally:
+                tcp_server.shutdown()
+        threading.Thread(target=monitor_launcher, name="launcher-watch", daemon=True).start()
     try:
-        tcp_server.serve_forever(poll_interval=0.5)
+        tcp_server.serve_forever(poll_interval=0.15)
     except KeyboardInterrupt:
         print("\nStopping server", flush=True)
     finally:
@@ -2681,10 +2703,11 @@ def main():
     parser.add_argument("--map", dest="map_name", default=DEFAULT_MAP, help="map name, or server_random (default: server chooses one)")
     parser.add_argument("--max-players", type=int, default=30, help="maximum connected clients")
     parser.add_argument("--no-firewall", action="store_true", help="skip Windows firewall setup")
+    parser.add_argument("--managed", action="store_true", help="stop when launcher stdin closes")
     args = parser.parse_args()
     if not args.no_firewall:
         _ensure_windows_firewall_rule(args.port)
-    run_server(args.host, args.port, args.map_name, args.max_players)
+    run_server(args.host, args.port, args.map_name, args.max_players, args.managed)
 
 
 if __name__ == "__main__":
